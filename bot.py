@@ -134,8 +134,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             save_db(db)
             await update.message.reply_text(m + " number set hoise", reply_markup=admin_kb())
         except:
-            await update.message.reply_text("Vul format! bKash |except:
             await update.message.reply_text("Vul format! bKash | 017XXX")
+
         context.user_data["state"] = None
         return
     if state == "set_ref" and is_admin:
