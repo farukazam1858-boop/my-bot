@@ -1,4 +1,5 @@
 import os
+import asyncio
 import threading
 from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -7,7 +8,6 @@ from telegram.ext import Application, CommandHandler, CallbackQueryHandler, Cont
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 
-# Render কে জাগিয়ে রাখার জন্য ছোট সার্ভার
 app = Flask(__name__)
 @app.route('/')
 def home():
@@ -30,14 +30,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     if query.data == "products":
-        await query.edit_message_text("আমাদের প্রোডাক্ট:\n1. পাঞ্জাবি - ১২০০ টাকা\n2. শার্ট - ৮০০ টাকা\n3. প্যান্ট - ৯০০ টাকা\n\nঅর্ডার করতে /start দিয়ে অর্ডার বাটনে চাপ দিন।")
+        await query.edit_message_text("আমাদের প্রোডাক্ট:\n1. পাঞ্জাবি - ১২০০ টাকা\n2. শার্ট - ৮০০ টাকা\n3. প্যান্ট - ৯০০ টাকা")
     elif query.data == "contact":
         await query.edit_message_text("যোগাযোগ: 018XXXXXXXX\nঠিকানা: উখিয়া, কক্সবাজার")
     elif query.data == "order":
-        await query.edit_message_text("অর্ডার করতে আপনার নাম, ঠিকানা, প্রোডাক্টের নাম লিখে পাঠান। আমরা কল দিবো ইনশাআল্লাহ।")
+        await query.edit_message_text("অর্ডার করতে আপনার নাম, ঠিকানা, প্রোডাক্টের নাম লিখে পাঠান।")
 
 def main():
     threading.Thread(target=run_flask, daemon=True).start()
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     application = Application.builder().token(BOT_TOKEN).build()
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CallbackQueryHandler(button_handler))
