@@ -1,11 +1,11 @@
-import os, asyncio, threading, sqlite3, random
+import os, asyncio, threading, sqlite3
 from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, BotCommand
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
-SUPPORT_USER = "@yoursmsshopsupportline"
+SUPPORT_USER = "@Faruk_Azam"
 
 app = Flask(__name__)
 @app.route('/')
@@ -34,10 +34,22 @@ def get_user(uid,name=""):
     return r
 
 def is_admin(uid): return uid==ADMIN_ID
-def main_kb():
-    return ReplyKeyboardMarkup([[KeyboardButton("🛍️ All Services"),KeyboardButton("🏦 Deposit")],[KeyboardButton("👤 Profile"),KeyboardButton("📞 Support")],[KeyboardButton("🔗 Get Code"),KeyboardButton("🎁 Referral")]],resize_keyboard=True)
+
+def main_kb(uid):
+    rows=[[KeyboardButton("🛍️ All Services"),KeyboardButton("🏦 Deposit")],[KeyboardButton("👤 Profile"),KeyboardButton("📞 Support")],[KeyboardButton("🔗 Get Code"),KeyboardButton("🎁 Referral")]]
+    if is_admin(uid):
+        rows.append([KeyboardButton("🛡️ ADMIN PANEL")])
+    return ReplyKeyboardMarkup(rows,resize_keyboard=True)
+
+# ছবির মতো বাটন সাজানো - BUY PRODUCTS উপরে একা, তারপর 2টা 2টা
 def buy_kb():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🛒 BUY PRODUCTS",callback_data="buy")],[InlineKeyboardButton("📧 ACTIVE GMAIL",callback_data="buy"),InlineKeyboardButton("🔗 TOKEN CODE",callback_data="token")],[InlineKeyboardButton("💲 DEPOSIT",callback_data="deposit"),InlineKeyboardButton("🌟 BALANCE",callback_data="balance")],[InlineKeyboardButton("🛍️ ORDERS",callback_data="orders"),InlineKeyboardButton("🔗 REFERRAL",callback_data="referral")],[InlineKeyboardButton("✈️ SUPPORT",callback_data="support")]])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🛒 BUY PRODUCTS",callback_data="buy")],
+        [InlineKeyboardButton("📧 ACTIVE GMAIL",callback_data="buy"), InlineKeyboardButton("🔗 TOKEN CODE",callback_data="token")],
+        [InlineKeyboardButton("💲 DEPOSIT",callback_data="deposit"), InlineKeyboardButton("🌟 BALANCE",callback_data="balance")],
+        [InlineKeyboardButton("🛍️ ORDERS",callback_data="orders"), InlineKeyboardButton("🔗 REFERRAL",callback_data="referral")],
+        [InlineKeyboardButton("✈️ SUPPORT",callback_data="support")],
+    ])
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u=get_user(update.effective_user.id, update.effective_user.first_name)
@@ -48,17 +60,31 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if rid!=update.effective_user.id:
                 cur.execute("UPDATE users SET ref_by=? WHERE id=? AND ref_by IS NULL",(rid,update.effective_user.id)); conn.commit()
         except: pass
-    txt=f"💖 Welcome {update.effective_user.first_name}! 🛍️ আমাদের Shop এ স্বাগতম:\n\n✅ Premium Proxy\n✅ Premium VPN\n✅ Hotmail / Outlook (High quality)\n✅ Telegram Premium Buy\n\n🏆 Trusted service\n🔝 Auto fast service\n\n📌 নিচের মেনু ব্যবহার করুন:"
-    await update.message.reply_text(txt, reply_markup=main_kb())
-    await update.message.reply_text("🛍️ OTP SHOP • PREMIUM", reply_markup=buy_kb())
+    # ছবির 1 নাম্বার মেসেজের মতো Welcome
+    txt1=f"💖 প্রিয় মেম্বারগণ, সুখবর! 🎉\nআমাদের বটে এখন সব প্রোডাক্ট available আছে —\n\n✅ Gmail OTP · Facebook ID · Fresh Gmail\n✅ Outlook / Hotmail · Outlook Domain\n✅ Number · Proxy / VPN\n\n⚡ সবই instant delivery — নিচের button থেকে এখনই কিনতে পারেন!\n\nধন্যবাদ ❤️\n— OTP SHOP · PREMIUM"
+    await update.message.reply_text(txt1, reply_markup=main_kb(update.effective_user.id))
+    # ছবির 4 নাম্বার মেসেজের মতো /start এর মেইন মেনু
+    txt2=f"🟣 OTP SHOP · PREMIUM\n──────────────────\n👋 Hello, {update.effective_user.first_name}\n\n🏪 Open shop / main menu\n/start\n💰 My balance\n/balance\n🆘 Support\n/support"
+    if is_admin(update.effective_user.id):
+        txt2+=f"\n🛡️ Admin Panel\n/admin"
+    await update.message.reply_text(txt2, reply_markup=buy_kb())
+
+async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    u=get_user(update.effective_user.id)
+    await update.message.reply_text(f"🌟 Your balance: {u[2]:.3f}$\n\n💲 Deposit করতে নিচে চাপ দিন:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💲 DEPOSIT",callback_data="deposit")]]))
+
+async def support_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await show_support(update, context)
 
 async def show_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u=get_user(update.effective_user.id)
     cur.execute("SELECT * FROM products WHERE active=1"); rows=cur.fetchall()
     kb=[]
+    # ছবির মতো - বাটনে শুধু নাম, দাম/স্টক বাটনে না
+    icons={"Gmail OTP":"📧","Proxy / VPN":"🛡️","Outlook / Hotmail":"📧","Outlook Domain":"🌐","Facebook ID":"📘","Number":"☎️","Mail":"📧"}
     for r in rows:
-        cur.execute("SELECT COUNT(*) FROM stock WHERE product_id=? AND sold=0",(r[0],)); stock=cur.fetchone()[0]
-        kb.append([InlineKeyboardButton(f"{r[1]} - {r[2]}$ | Stock: {stock}", callback_data=f"cat_{r[0]}")])
+        icon=icons.get(r[1],"📦")
+        kb.append([InlineKeyboardButton(f"{icon} {r[1]}", callback_data=f"cat_{r[0]}")])
     kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back")])
     txt=f"🌟 Your balance: {u[2]:.3f}$\n👆 Tap a category to buy instantly"
     if update.callback_query: await update.callback_query.edit_message_text(txt, reply_markup=InlineKeyboardMarkup(kb))
@@ -72,7 +98,8 @@ async def show_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def show_support(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb=InlineKeyboardMarkup([[InlineKeyboardButton("✈️ CONTACT SUPPORT",url=f"https://t.me/{SUPPORT_USER.replace('@','')}")],[InlineKeyboardButton("✍️ Write Message Here",callback_data="write_support")],[InlineKeyboardButton("❌ Back",callback_data="back")]])
-    txt=f"✈️ SUPPORT\nযেকোনো সমস্যায় message করুন।\nSupport: {SUPPORT_USER}"
+    # ছবির মতো SUPPORT লেখা
+    txt=f"✈️ SUPPORT\n──────────────────\nযেকোনো সমস্যায় message করুন —\nযত দ্রুত সম্ভব reply দেওয়া হবে।\n\n👨‍💼 Support:\n{SUPPORT_USER}"
     if update.callback_query: await update.callback_query.edit_message_text(txt, reply_markup=kb)
     else: await update.message.reply_text(txt, reply_markup=kb)
 
@@ -87,7 +114,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ])
     cur.execute("SELECT COUNT(*) FROM users"); uc=cur.fetchone()[0]
     cur.execute("SELECT COUNT(*) FROM deposits WHERE status='pending'"); pc=cur.fetchone()[0]
-    await update.message.reply_text(f"🛡️ ADMIN PANEL\n\n👥 Users: {uc}\n⏳ Pending Deposit: {pc}\n\nনিচ থেকে বেছে নিন:", reply_markup=kb)
+    await update.message.reply_text(f"🛡️ ADMIN PANEL\n──────────────────\n\n👥 Users: {uc}\n⏳ Pending Deposit: {pc}\n\nনিচ থেকে বেছে নিন:", reply_markup=kb)
 
 async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q=update.callback_query; await q.answer(); d=q.data
@@ -171,8 +198,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         u=get_user(q.from_user.id); await q.edit_message_text(f"🌟 Your balance: {u[2]:.3f}$", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back",callback_data="back")]]))
     elif d=="support": await show_support(update, context)
     elif d=="referral":
-        u=get_user(q.from_user.id); await q.edit_message_text(f"🎁 Referral\nLink: https://t.me/{context.bot.username}?start=ref{u[0]}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back",callback_data="back")]]))
-    elif d=="token": context.user_data["wait"]="token"; await q.edit_message_text("🔐 TOKEN CODE\nSend one line:\nemail|password|token\nor email|token\nCancel: /cancel")
+        u=get_user(q.from_user.id); await q.edit_message_text(f"🎁 Referral\nLink: https://t.me/{context.bot.username}?start=ref{u[0]}\n\nLink share করুন → বন্ধু প্রথম deposit করলেই bonus পাবেন।", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back",callback_data="back")]]))
+    elif d=="token": context.user_data["wait"]="token"; await q.edit_message_text("🔐 TOKEN CODE\n──────────────────\nSend one line:\nemail|password|token\nor email|token\n\nCancel: /cancel")
     elif d=="orders":
         cur.execute("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 5",(q.from_user.id,)); rows=cur.fetchall()
         txt="🛍️ ORDERS\n" + ("\n".join([f"{r[2]} - {r[3]}" for r in rows]) if rows else "কোনো অর্ডার নেই।")
@@ -200,12 +227,13 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     txt=update.message.text; wait=context.user_data.get("wait")
     if txt=="🛍️ All Services": await show_buy(update, context); return
     if txt=="🏦 Deposit": await show_deposit(update, context); return
+    if txt=="🛡️ ADMIN PANEL": await admin_cmd(update, context); return
     if txt=="👤 Profile":
         u=get_user(update.effective_user.id); await update.message.reply_text(f"👤 Profile\nID: {u[0]}\nName: {u[1]}\n💰 Balance: {u[2]:.3f}$\n🔗 https://t.me/{context.bot.username}?start=ref{u[0]}"); return
     if txt=="📞 Support": await show_support(update, context); return
     if txt=="🔗 Get Code": context.user_data["wait"]="token"; await update.message.reply_text("🔐 TOKEN CODE\nSend: email|password|token"); return
     if txt=="🎁 Referral":
-        u=get_user(update.effective_user.id); await update.message.reply_text(f"🎁 Link:\nhttps://t.me/{context.bot.username}?start=ref{u[0]}"); return
+        u=get_user(update.effective_user.id); await update.message.reply_text(f"🎁 Link:\nhttps://t.me/{context.bot.username}?start=ref{u[0]}\n\nLink share করুন → বন্ধু প্রথম deposit করলেই bonus পাবেন।"); return
     if txt=="/cancel": context.user_data["wait"]=None; await update.message.reply_text("Cancelled ✅"); return
     if not wait: return
     if wait=="addprod" and is_admin(update.effective_user.id):
@@ -256,12 +284,17 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except: pass
         context.user_data["wait"]=None; return
 
+async def post_init(app_bot):
+    await app_bot.bot.set_my_commands([BotCommand("start","🏪 Open shop / main menu"),BotCommand("balance","💰 My balance"),BotCommand("support","🆘 Support"),BotCommand("admin","🛡️ Admin Panel")])
+
 def main():
     threading.Thread(target=run_flask, daemon=True).start()
     loop=asyncio.new_event_loop(); asyncio.set_event_loop(loop)
-    app_bot=Application.builder().token(BOT_TOKEN).build()
+    app_bot=Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app_bot.add_handler(CommandHandler("start", start))
     app_bot.add_handler(CommandHandler("admin", admin_cmd))
+    app_bot.add_handler(CommandHandler("balance", balance_cmd))
+    app_bot.add_handler(CommandHandler("support", support_cmd))
     app_bot.add_handler(CallbackQueryHandler(button_handler))
     app_bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     print("Bot Running..."); app_bot.run_polling()
