@@ -1,8 +1,13 @@
 import os, sqlite3, asyncio
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "PASTE_YOUR_TOKEN_HERE")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+ADMIN_ID_STR = os.environ.get("ADMIN_ID", "0").strip()
+ADMIN_ID = int(ADMIN_ID_STR) if ADMIN_ID_STR.isdigit() else 0
+if not BOT_TOKEN:
+    print("ERROR: BOT_TOKEN Render Environment এ দেওয়া নাই!")
+if ADMIN_ID == 0:
+    print("ERROR: ADMIN_ID Render Environment এ দেওয়া নাই! /admin কাজ করবে না।")
 DB = "shop.db"
 conn = sqlite3.connect(DB, check_same_thread=False)
 cur = conn.cursor()
@@ -17,11 +22,11 @@ conn.commit()
 DEFAULTS = {
     "rate": "132", "bkash": "01700000000", "nagad": "01700000000", "rocket": "01700000000", "binance": "YOUR_BINANCE_ID",
     "support": "@Faruk_Azam", "referral_pct": "5", "min_deposit": "20",
-    "welcome_msg": "🆔 OTP SHOP • PREMIUM\n\n👋 প্রিয় মেম্বারগণ, স্বাগতম!\n\n🛒 নিচের বাটন থেকে কিনুন।\n💰 Deposit করে Balance নিন।",
+    "welcome_msg": "OTP SHOP PREMIUM\n\nপ্রিয় মেম্বারগণ, স্বাগতম!\n\nনিচের বাটন থেকে কিনুন।\nDeposit করে Balance নিন।",
     "channel_username": "@DGT_STR_SHOP_UPDATE", "channel_link": "https://t.me/DGT_STR_SHOP_UPDATE",
-    "join_required": "1", "maintenance": "0", "maintenance_msg": "🛠️ বট এখন Maintenance এ আছে। একটু পরে চেষ্টা করুন।",
-    "deposit_time": "সকাল ৮টা — রাত ১২টা",
-    "delivery_note": "✅ Next codes · unlimited time\n❌ NO REFUND — final sale\n👉 Tap email / line to copy"
+    "join_required": "1", "maintenance": "0", "maintenance_msg": "বট এখন Maintenance এ আছে। একটু পরে চেষ্টা করুন।",
+    "deposit_time": "সকাল ৮টা - রাত ১২টা",
+    "delivery_note": "Next codes unlimited time\nNO REFUND - final sale\nTap email / line to copy"
 }
 def get_set(k):
     cur.execute("SELECT value FROM settings WHERE key=?", (k,))
@@ -52,12 +57,14 @@ async def check_join(update, context):
         m = await context.bot.get_chat_member(get_set("channel_username"), update.effective_user.id)
         if m.status in ["left","kicked"]:
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("📢 Join Channel", url=get_set("channel_link"))],[InlineKeyboardButton("✅ Joined - Check", callback_data="check_join")]])
-            await update.effective_message.reply_text("⚠️ প্রথমে চ্যানেলে Join করুন।", reply_markup=kb); return False
+            msg = update.effective_message or (update.callback_query.message if update.callback_query else None)
+            if msg: await msg.reply_text("প্রথমে চ্যানেলে Join করুন।", reply_markup=kb)
+            return False
         return True
     except: return True
 async def notify_new_stock(context, product_name, price, count):
     cur.execute("SELECT user_id FROM users WHERE banned=0"); users=cur.fetchall()
-    msg = f"📦 **নতুন স্টক এসেছে!**\n\n✅ {product_name}\n💰 দাম: {price}$\n📥 স্টক: {count} টা\n\n🛒 এখনই কিনতে নিচে BUY PRODUCTS চাপুন।"
+    msg = f"📦 নতুন স্টক এসেছে!\n\n✅ {product_name}\n💰 দাম: {price}$\n📥 স্টক: {count} টা\n\n🛒 এখনই কিনতে নিচে BUY PRODUCTS চাপুন।"
     for (uid,) in users:
         try: await context.bot.send_message(chat_id=uid, text=msg, parse_mode="Markdown"); await asyncio.sleep(0.05)
         except: pass
@@ -75,28 +82,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_join(update, context): return
     await update.message.reply_text(get_set("welcome_msg"), reply_markup=main_kb())
 async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id!=ADMIN_ID: await update.message.reply_text("❌ You are not admin."); return
+    if update.effective_user.id!=ADMIN_ID:
+        await update.message.reply_text(f"❌ You are not admin.\nYour ID: {update.effective_user.id}\nADMIN_ID in Render: {ADMIN_ID}")
+        return
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("⚙️ Settings", callback_data="adm_settings")],
         [InlineKeyboardButton("📦 Products", callback_data="adm_products"), InlineKeyboardButton("📥 Add Stock", callback_data="adm_addstock")],
         [InlineKeyboardButton("💰 Deposits", callback_data="adm_deposits"), InlineKeyboardButton("👥 Users", callback_data="adm_users")],
         [InlineKeyboardButton("📢 Broadcast", callback_data="adm_broadcast"), InlineKeyboardButton("📊 Stats", callback_data="adm_stats")],
     ])
-    await update.message.reply_text("👑 **ADMIN PANEL**\nসবকিছু এখান থেকে চালাবেন।", reply_markup=kb, parse_mode="Markdown")
+    await update.message.reply_text("👑 ADMIN PANEL\nসবকিছু এখান থেকে চালাবেন।", reply_markup=kb, parse_mode="Markdown")
 async def show_settings(q):
-    txt = f"""⚙️ **SETTINGS**
-💱 Rate: {get_set('rate')} ৳
-📱 bKash: {get_set('bkash')}
-📱 Nagad: {get_set('nagad')}
-📱 Rocket: {get_set('rocket')}
-🟡 Binance: {get_set('binance')}
-📞 Support: {get_set('support')}
-🎁 Referral: {get_set('referral_pct')}%
-💰 Min Deposit: {get_set('min_deposit')} ৳
-⏰ Deposit Time: {get_set('deposit_time')}
-📢 Channel: {get_set('channel_username')}
-🔒 Join: {'ON' if get_set('join_required')=='1' else 'OFF'}
-🛠️ Maintenance: {'ON' if get_set('maintenance')=='1' else 'OFF'}"""
+    txt = f"⚙️ SETTINGS\n\n💱 Rate: {get_set('rate')} ৳\n📱 bKash: {get_set('bkash')}\n📱 Nagad: {get_set('nagad')}\n📱 Rocket: {get_set('rocket')}\n🟡 Binance: {get_set('binance')}\n📞 Support: {get_set('support')}\n🎁 Referral: {get_set('referral_pct')}%\n💰 Min Deposit: {get_set('min_deposit')} ৳\n⏰ Deposit Time: {get_set('deposit_time')}\n📢 Channel: {get_set('channel_username')}\n🔒 Join: {'ON' if get_set('join_required')=='1' else 'OFF'}\n🛠️ Maintenance: {'ON' if get_set('maintenance')=='1' else 'OFF'}"
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("💱 Rate", callback_data="set_rate"), InlineKeyboardButton("🎁 Referral %", callback_data="set_referral_pct")],
         [InlineKeyboardButton("📱 bKash", callback_data="set_bkash"), InlineKeyboardButton("📱 Nagad", callback_data="set_nagad")],
@@ -107,56 +104,86 @@ async def show_settings(q):
         [InlineKeyboardButton("🔒 Join ON/OFF", callback_data="toggle_join"), InlineKeyboardButton("🛠️ Maintenance ON/OFF", callback_data="toggle_maint")],
         [InlineKeyboardButton("⬅️ Back", callback_data="back_admin")],
     ])
-    await q.edit_message_text(txt, reply_markup=kb, parse_mode="Markdown")
+    try: await q.edit_message_text(txt, reply_markup=kb, parse_mode="Markdown")
+    except: await q.message.reply_text(txt, reply_markup=kb, parse_mode="Markdown")
+async def show_products(q):
+    cur.execute("SELECT * FROM products"); rows=cur.fetchall()
+    if not rows:
+        try: await q.edit_message_text("কোনো প্রোডাক্ট নাই")
+        except: await q.message.reply_text("কোনো প্রোডাক্ট নাই")
+        return
+    kb=InlineKeyboardMarkup([[InlineKeyboardButton(f"{r[1]} - {r[2]}$ | Stock: {get_stock_count(r[0])}", callback_data=f"buy_{r[0]}")] for r in rows])
+    try: await q.edit_message_text("🛒 প্রোডাক্ট বেছে নিন:", reply_markup=kb)
+    except: await q.message.reply_text("🛒 প্রোডাক্ট বেছে নিন:", reply_markup=kb)
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q=update.callback_query; data=q.data; uid=update.effective_user.id
+    q=update.callback_query
+    try: await q.answer()
+    except: pass
+    data=q.data; uid=update.effective_user.id
     if data=="check_join":
-        await q.delete_message(); await start(update, context); return
+        try: await q.delete_message()
+        except: pass
+        await start(update, context); return
     if data=="menu":
         await q.message.reply_text("Menu", reply_markup=main_kb()); return
-    if data=="buy_again":
+    if data=="buy_again" or data=="buy_list":
         await show_products(q); return
     if data.startswith("checkcode_"):
         email=data.replace("checkcode_","")
         cur.execute("SELECT token FROM user_tokens WHERE email=?", (email,)); r=cur.fetchone()
-        if not r: await q.answer("Token পাওয়া যায়নি, আবার পাঠান।", show_alert=True); return
-        await q.message.reply_text(f"🔗 OTP / Code: নিচের কোড চেক চাপুন\n🧿 {email}\n\n✅ Token পাওয়া গেছে। আপনার কোড চেক করা হচ্ছে...\nSupport: {get_set('support')}")
+        if not r:
+            await q.message.reply_text("Token পাওয়া যায়নি, আবার পাঠান।"); return
+        await q.message.reply_text(f"🔗 OTP / Code: নিচের কোড চেক চাপুন\n🧿 {email}\n\n✅ Token পাওয়া গেছে।\nSupport: {get_set('support')}")
         return
     if data=="back_admin":
-        await q.edit_message_text("👑 ADMIN PANEL", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Settings", callback_data="adm_settings")]])); return
-    if uid!=ADMIN_ID and not data.startswith(("buy_","qty_","checkcode_")):
-        await q.answer(); return
+        try: await q.edit_message_text("👑 ADMIN PANEL", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Settings", callback_data="adm_settings")]]))
+        except: await q.message.reply_text("👑 ADMIN PANEL")
+        return
+    if data.startswith("adm_") or data.startswith("set_") or data.startswith("toggle_") or data.startswith("dep_") or data.startswith("stockfor_"):
+        if uid!=ADMIN_ID:
+            await q.message.reply_text("❌ You are not admin."); return
     if data=="adm_settings": await show_settings(q); return
     if data=="toggle_join":
         set_set("join_required","0" if get_set("join_required")=="1" else "1"); await show_settings(q); return
     if data=="toggle_maint":
         set_set("maintenance","0" if get_set("maintenance")=="1" else "1"); await show_settings(q); return
     if data.startswith("set_"):
-        context.user_data["waiting_for"]=data.replace("set_",""); await q.answer(); await q.message.reply_text(f"✏️ নতুন মান পাঠান: {context.user_data['waiting_for']}\nবর্তমান: {get_set(context.user_data['waiting_for'])}"); return
+        context.user_data["waiting_for"]=data.replace("set_",""); await q.message.reply_text(f"✏️ নতুন মান পাঠান: {context.user_data['waiting_for']}\nবর্তমান: {get_set(context.user_data['waiting_for'])}"); return
     if data=="adm_products":
         cur.execute("SELECT * FROM products"); rows=cur.fetchall()
         txt="📦 Products:\n"+"\n".join([f"{r[0]}. {r[1]} - {r[2]}$ | Stock: {get_stock_count(r[0])}" for r in rows]) if rows else "কোনো প্রোডাক্ট নাই"
         kb=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Add Product - নাম|দাম লিখে পাঠান", callback_data="adm_add_product")],[InlineKeyboardButton("⬅️ Back", callback_data="back_admin")]])
-        await q.edit_message_text(txt, reply_markup=kb); return
+        try: await q.edit_message_text(txt, reply_markup=kb)
+        except: await q.message.reply_text(txt, reply_markup=kb)
+        return
     if data=="adm_add_product":
         context.user_data["waiting_for"]="__add_product"; await q.message.reply_text("➕ প্রোডাক্ট পাঠান এইভাবে:\nLong Live Hotmail|0.0063"); return
     if data=="adm_addstock":
         cur.execute("SELECT * FROM products"); rows=cur.fetchall()
         if not rows: await q.message.reply_text("আগে প্রোডাক্ট যোগ করুন।"); return
         kb=InlineKeyboardMarkup([[InlineKeyboardButton(f"{r[1]}", callback_data=f"stockfor_{r[0]}")] for r in rows])
-        await q.edit_message_text("কোন প্রোডাক্টে স্টক দিবেন?", reply_markup=kb); return
+        try: await q.edit_message_text("কোন প্রোডাক্টে স্টক দিবেন?", reply_markup=kb)
+        except: await q.message.reply_text("কোন প্রোডাক্টে স্টক দিবেন?", reply_markup=kb)
+        return
     if data.startswith("stockfor_"):
-        pid=int(data.replace("stockfor_","")); context.user_data["waiting_for"]=f"__stock_{pid}"
+        try: pid=int(data.replace("stockfor_",""))
+        except: return
+        context.user_data["waiting_for"]=f"__stock_{pid}"
         await q.message.reply_text(f"📥 Product ID {pid} এর জন্য স্টক পাঠান।\nএক লাইনে একটা করে:\nemail|pass|token"); return
     if data=="adm_deposits":
         cur.execute("SELECT * FROM deposits WHERE status='pending'"); rows=cur.fetchall()
-        if not rows: await q.edit_message_text("কোনো Pending Deposit নাই"); return
+        if not rows:
+            try: await q.edit_message_text("কোনো Pending Deposit নাই")
+            except: await q.message.reply_text("কোনো Pending Deposit নাই")
+            return
         for r in rows:
             kb=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve", callback_data=f"dep_ok_{r[0]}"), InlineKeyboardButton("❌ Reject", callback_data=f"dep_no_{r[0]}")]])
             await q.message.reply_text(f"💰 ID:{r[0]} User:{r[1]} {r[2]} {r[3]}৳ Trx:{r[4]}", reply_markup=kb)
         return
     if data.startswith("dep_ok_"):
-        did=int(data.replace("dep_ok_","")); cur.execute("SELECT user_id, amount FROM deposits WHERE id=?", (did,)); r=cur.fetchone()
+        try: did=int(data.replace("dep_ok_",""))
+        except: return
+        cur.execute("SELECT user_id, amount FROM deposits WHERE id=?", (did,)); r=cur.fetchone()
         if r:
             usd=r[1]/float(get_set("rate")); cur.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (usd, r[0])); cur.execute("UPDATE deposits SET status='approved' WHERE id=?", (did,)); conn.commit()
             cur.execute("SELECT ref_by FROM users WHERE user_id=?", (r[0],)); ref=cur.fetchone()
@@ -169,30 +196,42 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except: pass
         return
     if data.startswith("dep_no_"):
-        did=int(data.replace("dep_no_","")); cur.execute("UPDATE deposits SET status='rejected' WHERE id=?", (did,)); conn.commit(); await q.message.reply_text("❌ Rejected"); return
+        try: did=int(data.replace("dep_no_",""))
+        except: return
+        cur.execute("UPDATE deposits SET status='rejected' WHERE id=?", (did,)); conn.commit(); await q.message.reply_text("❌ Rejected"); return
     if data=="adm_users":
-        cur.execute("SELECT COUNT(*) FROM users"); await q.edit_message_text(f"👥 Total Users: {cur.fetchone()[0]}"); return
+        cur.execute("SELECT COUNT(*) FROM users")
+        try: await q.edit_message_text(f"👥 Total Users: {cur.fetchone()[0]}")
+        except: await q.message.reply_text(f"👥 Total Users: {cur.fetchone()[0]}")
+        return
     if data=="adm_stats":
         cur.execute("SELECT COUNT(*) FROM users"); u=cur.fetchone()[0]
         cur.execute("SELECT COUNT(*) FROM orders"); o=cur.fetchone()[0]
-        await q.edit_message_text(f"📊 Stats\n👥 Users: {u}\n🧾 Orders: {o}"); return
+        try: await q.edit_message_text(f"📊 Stats\n👥 Users: {u}\n🧾 Orders: {o}")
+        except: await q.message.reply_text(f"📊 Stats\n👥 Users: {u}\n🧾 Orders: {o}")
+        return
     if data=="adm_broadcast":
         context.user_data["waiting_for"]="__broadcast"; await q.message.reply_text("📢 Broadcast মেসেজ পাঠান। সব ইউজারের কাছে যাবে।"); return
-    if data=="buy_list": await show_products(q); return
     if data.startswith("buy_"):
-        pid=int(data.replace("buy_","")); cur.execute("SELECT * FROM products WHERE id=?", (pid,)); p=cur.fetchone()
+        try: pid=int(data.replace("buy_",""))
+        except: return
+        cur.execute("SELECT * FROM products WHERE id=?", (pid,)); p=cur.fetchone()
         if not p: return
         bal=get_balance(uid); stock=get_stock_count(pid); rate=float(get_set("rate"))
         txt=f"🧿 {p[1]}\n\n👑 {p[2]}$ / pcs (~{p[2]*rate:.2f}৳)\n🌼 Balance: {bal:.3f}$\n🟢 Stock: {stock}\n\n🖐️ কয়টা কিনবেন?\n(১টা → কোড চেক বাটন · ২+ → Excel + TOKEN CODE)"
         kb=InlineKeyboardMarkup([[InlineKeyboardButton("1️⃣ 1", callback_data=f"qty_{pid}_1"), InlineKeyboardButton("2️⃣ 2", callback_data=f"qty_{pid}_2"), InlineKeyboardButton("3️⃣ 3", callback_data=f"qty_{pid}_3")],[InlineKeyboardButton("✅ 5", callback_data=f"qty_{pid}_5"), InlineKeyboardButton("🔝 10", callback_data=f"qty_{pid}_10")],[InlineKeyboardButton("❌ Back", callback_data="buy_list")]])
-        await q.edit_message_text(txt, reply_markup=kb); return
+        try: await q.edit_message_text(txt, reply_markup=kb)
+        except: await q.message.reply_text(txt, reply_markup=kb)
+        return
     if data.startswith("qty_"):
-        _, pid, qty = data.split("_"); pid=int(pid); qty=int(qty)
+        try: _, pid, qty = data.split("_"); pid=int(pid); qty=int(qty)
+        except: return
         cur.execute("SELECT * FROM products WHERE id=?", (pid,)); p=cur.fetchone()
+        if not p: return
         total=p[2]*qty; bal=get_balance(uid)
-        if bal<total: await q.answer(f"Balance কম! লাগবে {total}$ আছে {bal:.3f}$", show_alert=True); return
+        if bal<total: await q.message.reply_text(f"Balance কম! লাগবে {total}$ আছে {bal:.3f}$"); return
         cur.execute("SELECT * FROM stocks WHERE product_id=? AND used=0 LIMIT ?", (pid, qty)); items=cur.fetchall()
-        if len(items)<qty: await q.answer("Stock কম!", show_alert=True); return
+        if len(items)<qty: await q.message.reply_text("Stock কম!"); return
         cur.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (total, uid))
         details=[]
         for it in items:
@@ -203,16 +242,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             kb=InlineKeyboardMarkup([[InlineKeyboardButton("✉️ কোড চেক", callback_data=f"checkcode_{email}")],[InlineKeyboardButton("🔄 BUY AGAIN", callback_data="buy_again")],[InlineKeyboardButton("❌ Menu", callback_data="menu")]])
             await q.message.reply_text(f"🧿 Email: {email}\n\n➡️ Full line:\n{line}\n\n🔗 OTP / Code: নিচের কোড চেক চাপুন\n{get_set('delivery_note')}", reply_markup=kb)
         else:
-            txt="🧾 আপনার অর্ডার (Excel / Text):\n\n"+"\n".join(details)+"\n\n🔗 TOKEN CODE এর জন্য উপরের লাইনগুলা TOKEN CODE এ পাঠান।\n"+get_set("delivery_note")
+            txt="🧾 আপনার অর্ডার:\n\n"+"\n".join(details)+"\n\n🔗 TOKEN CODE এর জন্য উপরের লাইনগুলা TOKEN CODE এ পাঠান।\n"+get_set("delivery_note")
             await q.message.reply_text(txt)
             kb=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 BUY AGAIN", callback_data="buy_again")],[InlineKeyboardButton("❌ Menu", callback_data="menu")]])
             await q.message.reply_text("✅ অর্ডার সম্পন্ন!", reply_markup=kb)
         return
-async def show_products(q):
-    cur.execute("SELECT * FROM products"); rows=cur.fetchall()
-    if not rows: await q.edit_message_text("কোনো প্রোডাক্ট নাই"); return
-    kb=InlineKeyboardMarkup([[InlineKeyboardButton(f"{r[1]} - {r[2]}$ | Stock: {get_stock_count(r[0])}", callback_data=f"buy_{r[0]}")] for r in rows])
-    await q.edit_message_text("🛒 প্রোডাক্ট বেছে নিন:", reply_markup=kb)
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     txt=update.message.text.strip(); uid=update.effective_user.id
     if uid==ADMIN_ID and "waiting_for" in context.user_data:
@@ -248,7 +282,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if txt=="📧 ACTIVE GMAIL":
         await update.message.reply_text("📧 ACTIVE GMAIL\n\n🛒 BUY PRODUCTS থেকে Gmail কিনুন। কিনার পর কোড চেক করতে পারবেন।", reply_markup=main_kb()); return
     if txt=="🔗 TOKEN CODE":
-        await update.message.reply_text("🔐 TOKEN CODE\n\nSend one line:\nemail|password|token\nor email|token\n\nCancel: /cancel", reply_markup=main_kb()); return
+        await update.message.reply_text("🔐 TOKEN CODE\n\nSend one line:\nemail|password|token\nor email|token", reply_markup=main_kb()); return
     if txt=="💲 DEPOSIT":
         await update.message.reply_text(f"💲 DEPOSIT\n\n⏰ Deposit সময়: {get_set('deposit_time')}\n💱 Rate: 1$ = {get_set('rate')}৳\n💰 Min: {get_set('min_deposit')}৳\n\n📱 bKash: {get_set('bkash')}\n📱 Nagad: {get_set('nagad')}\n📱 Rocket: {get_set('rocket')}\n🟡 Binance: {get_set('binance')}\n\nটাকা পাঠিয়ে TrxID পাঠান এইভাবে:\nbKash 100 TRX123", parse_mode="Markdown", reply_markup=main_kb()); return
     if txt=="🌼 BALANCE":
