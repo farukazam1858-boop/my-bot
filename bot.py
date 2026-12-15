@@ -1,6 +1,7 @@
 import os
 import logging
 import sqlite3
+import asyncio
 from datetime import datetime, timezone
 
 from telegram import (
@@ -715,7 +716,8 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     log.exception("Unhandled bot error", exc_info=context.error)
 
-def main():
+async def run_bot():
+    """Run PTB without Application.run_polling(), avoiding nested event-loop issues."""
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
@@ -724,8 +726,27 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     app.add_error_handler(error_handler)
-    log.info("Starting Telegram bot polling...")
-    app.run_polling(drop_pending_updates=True)
+
+    await app.initialize()
+    await app.start()
+    if app.updater is None:
+        raise RuntimeError("Telegram Updater is unavailable. Check python-telegram-bot installation.")
+
+    try:
+        await app.updater.start_polling(drop_pending_updates=True)
+        log.info("Bot is running. Polling started successfully.")
+        # Keep the Render worker alive until the process is stopped.
+        await asyncio.Event().wait()
+    finally:
+        log.info("Stopping Telegram bot...")
+        if app.updater and app.updater.running:
+            await app.updater.stop()
+        if app.running:
+            await app.stop()
+        await app.shutdown()
+
+def main():
+    asyncio.run(run_bot())
 
 if __name__ == "__main__":
     main()
