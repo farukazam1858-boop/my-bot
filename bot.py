@@ -1,6 +1,3 @@
-# DIGITAL STORE SHOP - Single Menu Version
-# pip install python-telegram-bot==20.7
-
 import sqlite3, random, string, asyncio
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
