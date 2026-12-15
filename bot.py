@@ -1,6 +1,6 @@
 import os, asyncio, threading, sqlite3
 from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove, BotCommand
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, BotCommand
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
@@ -33,7 +33,6 @@ def BKASH(): return get_set("bkash","01759286388")
 def SUPPORT(): return get_set("support","@Faruk_Azam")
 def REF_PCT(): return float(get_set("ref_pct","5"))
 
-# Default products
 cur.execute("SELECT COUNT(*) FROM products")
 if cur.fetchone()[0]==0:
     tops=[("VPN",1.20,"🛡️ Premium VPN"),("Proxy",1.00,"🌐 Premium Proxy"),("Trusted Mail",0.60,"📧 Trusted Mail"),("Other Domain Mail",0.80,"📧 Other Domain Mail"),("Recovery Added Mail",0.90,"📧 Recovery Added Mail"),("Gmail OTP",0.50,"📧 Gmail OTP - FB/IG 24H X/TT 6H"),("Outlook / Hotmail",0.80,"📧 Outlook / Hotmail"),("Outlook Domain",1.00,"🌐 Outlook Domain"),("Facebook ID",0.90,"📘 Facebook ID"),("Number",0.40,"☎️ Number")]
@@ -57,16 +56,13 @@ def get_user(uid,name="",username=""):
 def is_admin(uid): return uid==ADMIN_ID
 
 def main_kb():
-    return ReplyKeyboardRemove()
-
-def buy_kb():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🛒 BUY PRODUCTS",callback_data="buy")],
-        [InlineKeyboardButton("📧 ACTIVE GMAIL",callback_data="cat_gmail"), InlineKeyboardButton("🔗 TOKEN CODE",callback_data="mailcode")],
-        [InlineKeyboardButton("💲 DEPOSIT",callback_data="deposit"), InlineKeyboardButton("🌟 BALANCE",callback_data="balance")],
-        [InlineKeyboardButton("🛍️ ORDERS",callback_data="orders"), InlineKeyboardButton("🔗 REFERRAL",callback_data="referral")],
-        [InlineKeyboardButton("✈️ SUPPORT",callback_data="support")],
-    ])
+    return ReplyKeyboardMarkup([
+        [KeyboardButton("🛒 BUY PRODUCTS")],
+        [KeyboardButton("📧 ACTIVE GMAIL"), KeyboardButton("🔗 TOKEN CODE")],
+        [KeyboardButton("💲 DEPOSIT"), KeyboardButton("🌟 BALANCE")],
+        [KeyboardButton("🛍️ ORDERS"), KeyboardButton("🔗 REFERRAL")],
+        [KeyboardButton("✈️ SUPPORT")],
+    ], resize_keyboard=True)
 
 async def is_joined(bot, uid):
     try:
@@ -95,9 +91,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if rid!=user.id:
                 cur.execute("UPDATE users SET ref_by=? WHERE id=? AND ref_by IS NULL",(rid,user.id)); conn.commit()
         except: pass
-    txt=f"👋 স্বাগতম, {user.first_name}!\n\n🟣 DIGITAL STORE SHOP\n──────────────────\nপ্রিমিয়াম VPN, Proxy আর Mail সার্ভিস - সবচেয়ে দ্রুত ডেলিভারিতে, ২৪/৭\n\n👇 নিচের মেনু থেকে বেছে নিন:"
+    txt=f"🟣 OTP SHOP · PREMIUM\n──────────────────\n👋 Hello, {user.first_name}\n\n🌟 Balance: {u[3]:.3f}$ · ~{u[3]*RATE():.0f}৳\n🔥 Instant delivery · Auto refund\n✅ Gmail · Number · Outlook · VPN / Proxy\n\n👋 Choose a service from the menu below"
     await update.message.reply_text(txt, reply_markup=main_kb())
-    await update.message.reply_text(f"🟣 OTP SHOP · PREMIUM\n──────────────────\n👋 Hello, {user.first_name}\n\n🌟 Balance: {u[3]:.3f}$ · ~{u[3]*RATE():.0f}৳\n🔥 Instant delivery · Auto refund\n✅ Gmail · Number · Outlook · VPN / Proxy\n\n👋 Choose a service from the menu below", reply_markup=buy_kb())
 
 async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await need_join(update, context): return
@@ -314,10 +309,36 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await q.edit_message_text(f"💰 {m} — Deposit\n──────────────────\n📱 Number: {BKASH() if m=='BKASH' else 'Admin থেকে নিন'}\n💱 Rate: {RATE():.1f} ৳ = 1 $\n⏰ Minimum: 20 ৳ (শুধু টাকা — USDT / $ নয়)\n\n🖐️ এবার amount লিখুন (যেমন: 50)\n\nCancel: /cancel")
     elif d=="write_support": context.user_data["wait"]="support"; await q.edit_message_text("✍️ মেসেজ লিখে পাঠান।\nCancel: /cancel")
-    elif d=="back": await q.edit_message_text("🟣 DIGITAL STORE SHOP", reply_markup=buy_kb())
+    elif d=="back": await q.edit_message_text("🟣 DIGITAL STORE SHOP\n\nনিচের মেনু থেকে বেছে নিন:")
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     txt=update.message.text or ""; wait=context.user_data.get("wait"); user=update.effective_user
+    if txt=="🛒 BUY PRODUCTS": await show_buy(update, context, 0); return
+    if txt=="📧 ACTIVE GMAIL":
+        cur.execute("SELECT id FROM products WHERE name='Gmail OTP'"); r=cur.fetchone()
+        if r: await show_buy(update, context, r[0])
+        else: await show_buy(update, context, 0)
+        return
+    if txt=="🔗 TOKEN CODE": await show_mailcode(update, context); return
+    if txt=="💲 DEPOSIT": await show_deposit(update, context); return
+    if txt=="🌟 BALANCE":
+        u=get_user(user.id); await update.message.reply_text(f"🌟 Your Balance\n──────────────────\n💰 Available: {u[3]:.3f}$ · ~{u[3]*RATE():.0f}৳\n💸 Spent: {u[4]:.3f}$", reply_markup=main_kb()); return
+    if txt=="🛍️ ORDERS":
+        cur.execute("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 5",(user.id,)); rows=cur.fetchall()
+        t="🛍️ ORDERS\n" + ("\n".join([f"{r[2]} - {r[3]}" for r in rows]) if rows else "কোনো অর্ডার নেই।")
+        await update.message.reply_text(t, reply_markup=main_kb()); return
+    if txt=="🔗 REFERRAL":
+        u=get_user(user.id); cur.execute("SELECT COUNT(*) FROM users WHERE ref_by=?",(user.id,)); refs=cur.fetchone()[0]
+        await update.message.reply_text(f"🎁 Referral\nLink:\nhttps://t.me/{context.bot.username}?start=ref_{u[0]}\n\n👥 Total: {refs}\n🎁 Bonus: {REF_PCT()}% প্রথম deposit-এ", reply_markup=main_kb()); return
+    if txt=="✈️ SUPPORT": await show_support(update, context); return
+    if txt=="🛍️ All Services": await show_buy(update, context, 0); return
+    if txt=="🏦 Deposit": await show_deposit(update, context); return
+    if txt=="👤 Profile": await show_profile(update, context); return
+    if txt=="📞 Support": await show_support(update, context); return
+    if txt=="🔗 Get Code": await show_mailcode(update, context); return
+    if txt=="🔄 Restart Bot": await start(update, context); return
+    if txt=="🎁 Referral":
+        u=get_user(user.id); await update.message.reply_text(f"🎁 Referral\nLink:\nhttps://t.me/{context.bot.username}?start=ref_{u[0]}"); return
     if txt=="/cancel": context.user_data["wait"]=None; await update.message.reply_text("Cancelled ✅"); return
     if not wait: return
     if wait=="set_rate" and is_admin(user.id): set_set("rate",txt); await update.message.reply_text(f"✅ Rate Change হইছে: {txt} ৳"); context.user_data["wait"]=None; return
