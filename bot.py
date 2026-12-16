@@ -1,752 +1,337 @@
-import os
-import logging
-import sqlite3
-import asyncio
-from datetime import datetime, timezone
+import os, asyncio, threading, sqlite3
+from flask import Flask
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, BotCommand
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 
-from telegram import (
-    Update, InlineKeyboardButton, InlineKeyboardMarkup,
-    ReplyKeyboardMarkup, KeyboardButton
-)
-from telegram.ext import (
-    ApplicationBuilder, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ContextTypes, filters
-)
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 
-# ============================================================
-# RENDER ENVIRONMENT VARIABLES
-# BOT_TOKEN = Telegram bot token from BotFather
-# ADMIN_ID  = Your numeric Telegram user ID
-# DB_PATH   = Optional persistent database path (recommended: /var/data/shop.db)
-# ============================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
-DB_PATH = os.getenv("DB_PATH", "shop.db")  # Set to /var/data/shop.db after attaching a Render Persistent Disk
+app = Flask(__name__)
+@app.route('/')
+def home(): return "Bot Running!"
+def run_flask(): app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
 
-logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    level=logging.INFO
-)
-log = logging.getLogger("proxy_shop")
+conn = sqlite3.connect("shop.db", check_same_thread=False)
+cur = conn.cursor()
+cur.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, username TEXT, balance REAL DEFAULT 0, spent REAL DEFAULT 0, ref_by INTEGER, banned INTEGER DEFAULT 0)")
+cur.execute("CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, price REAL, desc TEXT, parent INTEGER DEFAULT 0, active INTEGER DEFAULT 1)")
+cur.execute("CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER, item TEXT, sold INTEGER DEFAULT 0)")
+cur.execute("CREATE TABLE IF NOT EXISTS deposits(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, method TEXT, amount REAL, trxid TEXT, photo TEXT, status TEXT DEFAULT 'pending')")
+cur.execute("CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, product TEXT, item TEXT, price REAL)")
+cur.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
+cur.execute("CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY)")
+conn.commit()
 
-if not BOT_TOKEN:
-    raise RuntimeError("BOT_TOKEN is missing. Add BOT_TOKEN in Render Environment.")
-if ADMIN_ID <= 0:
-    raise RuntimeError("ADMIN_ID is missing or invalid. Add your numeric Telegram ID in Render Environment.")
+def get_set(k, default):
+    cur.execute("SELECT v FROM settings WHERE k=?", (k,)); r=cur.fetchone()
+    return r[0] if r else default
+def set_set(k,v):
+    cur.execute("INSERT OR REPLACE INTO settings(k,v) VALUES (?,?)",(k,str(v))); conn.commit()
+def RATE(): return float(get_set("rate","132"))
+def BKASH(): return get_set("bkash","01700000000")
+def NAGAD(): return get_set("nagad","01700000000")
+def ROCKET(): return get_set("rocket","01700000000")
+def BINANCE(): return get_set("binance","Binance ID")
+def SUPPORT(): return get_set("support","@YourSupport")
+def REF_PCT(): return float(get_set("ref_pct","5"))
+def MIN_DEP(): return float(get_set("min_dep","20"))
+def CHANNEL(): return get_set("channel","@YourChannel")
+def CHANNEL_URL(): return get_set("channel_url","https://t.me/YourChannel")
+def FORCE_JOIN(): return get_set("force_join","1")=="1"
+def WELCOME(): return get_set("welcome","👋 Hello! নিচের মেনু থেকে সার্ভিস বেছে নিন")
+def get_admins():
+    cur.execute("SELECT id FROM admins"); return [r[0] for r in cur.fetchall()] + [ADMIN_ID]
 
-# Create the parent folder if it exists as a path such as /var/data/shop.db.
-os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+def get_user(uid,name="",username=""):
+    cur.execute("SELECT * FROM users WHERE id=?", (uid,)); r=cur.fetchone()
+    if not r:
+        cur.execute("INSERT INTO users(id,name,username) VALUES (?,?,?)",(uid,name,username)); conn.commit()
+        return (uid,name,username,0,0,None,0)
+    return r
+def is_admin(uid): return uid in get_admins()
 
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
-db.row_factory = sqlite3.Row
-db.execute("PRAGMA foreign_keys = ON")
+def main_kb():
+    return ReplyKeyboardMarkup([[KeyboardButton("🛒 BUY PRODUCTS")],[KeyboardButton("💲 DEPOSIT"), KeyboardButton("🌟 BALANCE")],[KeyboardButton("🛍️ ORDERS"), KeyboardButton("🔗 REFERRAL")],[KeyboardButton("✈️ SUPPORT")]], resize_keyboard=True)
 
-def execute(sql, params=()):
-    cur = db.execute(sql, params)
-    db.commit()
-    return cur
+async def is_joined(bot, uid):
+    if not FORCE_JOIN(): return True
+    try:
+        m=await bot.get_chat_member(CHANNEL(), uid)
+        return m.status in ["member","administrator","creator"]
+    except: return False
 
-def one(sql, params=()):
-    return db.execute(sql, params).fetchone()
-
-def all_rows(sql, params=()):
-    return db.execute(sql, params).fetchall()
-
-def init_db():
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS settings (
-        key TEXT PRIMARY KEY, value TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS users (
-        user_id INTEGER PRIMARY KEY,
-        username TEXT DEFAULT '',
-        balance REAL DEFAULT 0,
-        ref_by INTEGER,
-        banned INTEGER DEFAULT 0,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE TABLE IF NOT EXISTS products (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        price REAL NOT NULL CHECK(price >= 0),
-        active INTEGER DEFAULT 1
-    );
-    CREATE TABLE IF NOT EXISTS stock (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        product_id INTEGER NOT NULL,
-        item TEXT NOT NULL,
-        used INTEGER DEFAULT 0,
-        FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE
-    );
-    CREATE TABLE IF NOT EXISTS deposits (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
-        method TEXT NOT NULL,
-        amount_bdt REAL NOT NULL,
-        trx_id TEXT NOT NULL,
-        photo_file_id TEXT,
-        status TEXT DEFAULT 'pending',
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        reviewed_at TEXT
-    );
-    CREATE TABLE IF NOT EXISTS orders (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
-        product_name TEXT NOT NULL,
-        quantity INTEGER NOT NULL,
-        total_usd REAL NOT NULL,
-        delivered TEXT NOT NULL,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
-    );
-    """)
-    defaults = {
-        "rate": "132",
-        "bkash": "01700000000",
-        "nagad": "01700000000",
-        "rocket": "01700000000",
-        "min_deposit": "20",
-        "referral_pct": "5",
-        "support": "@Faruk_Azam",
-        "welcome": "স্বাগতম! Proxy কিনতে BUY PROXIES চাপুন।",
-        "maintenance": "0",
-        "deposit_instructions": "Send Money করুন, তারপর TrxID ও Screenshot পাঠান।"
-    }
-    for key, value in defaults.items():
-        db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value))
-    db.commit()
-
-init_db()
-
-def setting(key):
-    row = one("SELECT value FROM settings WHERE key=?", (key,))
-    return row["value"] if row else ""
-
-def set_setting(key, value):
-    execute("INSERT INTO settings(key,value) VALUES(?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
-
-def is_admin(user_id):
-    return user_id == ADMIN_ID
-
-def ensure_user(user):
-    execute(
-        "INSERT OR IGNORE INTO users(user_id,username) VALUES(?,?)",
-        (user.id, user.username or "")
-    )
-    execute("UPDATE users SET username=? WHERE user_id=?", (user.username or "", user.id))
-
-def user_row(user_id):
-    return one("SELECT * FROM users WHERE user_id=?", (user_id,))
-
-def balance(user_id):
-    row = user_row(user_id)
-    return float(row["balance"]) if row else 0.0
-
-def stock_count(product_id):
-    row = one("SELECT COUNT(*) AS n FROM stock WHERE product_id=? AND used=0", (product_id,))
-    return int(row["n"])
-
-def main_keyboard():
-    return ReplyKeyboardMarkup([
-        [KeyboardButton("🛒 BUY PROXIES")],
-        [KeyboardButton("💳 DEPOSIT"), KeyboardButton("💰 BALANCE")],
-        [KeyboardButton("📦 MY ORDERS"), KeyboardButton("🎁 REFERRAL")],
-        [KeyboardButton("🆘 SUPPORT")]
-    ], resize_keyboard=True)
-
-def admin_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📦 Products", callback_data="a_products"),
-         InlineKeyboardButton("➕ Add Product", callback_data="a_add_product")],
-        [InlineKeyboardButton("📥 Add Stock", callback_data="a_add_stock"),
-         InlineKeyboardButton("💳 Pending Deposits", callback_data="a_deposits")],
-        [InlineKeyboardButton("👥 Users", callback_data="a_users"),
-         InlineKeyboardButton("🧾 Orders", callback_data="a_orders")],
-        [InlineKeyboardButton("📢 Broadcast", callback_data="a_broadcast"),
-         InlineKeyboardButton("📊 Statistics", callback_data="a_stats")],
-        [InlineKeyboardButton("⚙️ Settings", callback_data="a_settings")]
-    ])
+async def need_join(update, context):
+    uid=update.effective_user.id
+    if is_admin(uid): return False
+    if await is_joined(context.bot, uid): return False
+    kb=InlineKeyboardMarkup([[InlineKeyboardButton("📢 Join Channel",url=CHANNEL_URL())],[InlineKeyboardButton("✅ Joined - Check Again",callback_data="check_join")]])
+    txt="⚠️ বট ব্যবহার করতে আগে চ্যানেলে Join করেন"
+    if update.callback_query: await update.callback_query.edit_message_text(txt, reply_markup=kb)
+    elif update.message: await update.message.reply_text(txt, reply_markup=kb)
+    return True
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    ensure_user(user)
-    args = context.args
-    if args:
+    user=update.effective_user
+    if await need_join(update, context): return
+    u=get_user(user.id, user.first_name, user.username)
+    if u[6]==1: await update.message.reply_text("❌ আপনি Ban হয়েছেন।"); return
+    if context.args and context.args[0].startswith("ref"):
         try:
-            ref_id = int(args[0])
-            if ref_id != user.id and user_row(ref_id):
-                execute("UPDATE users SET ref_by=? WHERE user_id=? AND ref_by IS NULL",
-                        (ref_id, user.id))
-        except ValueError:
-            pass
-    if setting("maintenance") == "1" and not is_admin(user.id):
-        await update.message.reply_text("🛠️ বট Maintenance-এ আছে। পরে আবার চেষ্টা করুন।")
-        return
-    await update.message.reply_text(setting("welcome"), reply_markup=main_keyboard())
+            rid=int(context.args[0].replace("ref_","").replace("ref",""))
+            if rid!=user.id:
+                cur.execute("UPDATE users SET ref_by=? WHERE id=? AND ref_by IS NULL",(rid,user.id)); conn.commit()
+        except: pass
+    await update.message.reply_text(f"{WELCOME()}\n\n🌟 Balance: {u[3]:.3f}$ · ~{u[3]*RATE():.0f}৳", reply_markup=main_kb())
 
-async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Admin access নেই।")
-        return
-    await update.message.reply_text("👑 ADMIN CONTROL PANEL", reply_markup=admin_keyboard())
+async def show_buy(update: Update, context: ContextTypes.DEFAULT_TYPE, parent=0):
+    uid=update.effective_user.id if update.message else update.callback_query.from_user.id
+    u=get_user(uid)
+    cur.execute("SELECT * FROM products WHERE parent=? AND active=1",(parent,)); rows=cur.fetchall()
+    kb=[]
+    for r in rows: kb.append([InlineKeyboardButton(f"{r[1]} - {r[2]}$",callback_data=f"cat_{r[0]}")])
+    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back")])
+    txt=f"🛍️ Buy Products\nBalance: {u[3]:.3f}$"
+    if update.callback_query: await update.callback_query.edit_message_text(txt, reply_markup=InlineKeyboardMarkup(kb))
+    else: await update.message.reply_text(txt, reply_markup=InlineKeyboardMarkup(kb))
 
-async def send_products(message):
-    products = all_rows("SELECT * FROM products WHERE active=1 ORDER BY id DESC")
-    if not products:
-        await message.reply_text("এখন কোনো Proxy product নেই।")
-        return
-    buttons = []
-    for p in products:
-        buttons.append([InlineKeyboardButton(
-            f"{p['name']} | ${p['price']:.4f} | Stock: {stock_count(p['id'])}",
-            callback_data=f"p_{p['id']}"
-        )])
-    await message.reply_text("🛒 Proxy বেছে নিন:", reply_markup=InlineKeyboardMarkup(buttons))
+async def show_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb=InlineKeyboardMarkup([[InlineKeyboardButton("🌸 bKash",callback_data="dep_bkash"),InlineKeyboardButton("🟠 Nagad",callback_data="dep_nagad")],[InlineKeyboardButton("🟣 Rocket",callback_data="dep_rocket"),InlineKeyboardButton("🟡 Binance",callback_data="dep_binance")],[InlineKeyboardButton("🔙 Back",callback_data="back")]])
+    txt=f"💰 DEPOSIT\nRate: {RATE()} ৳ = 1 $\nMinimum: {MIN_DEP()} ৳"
+    if update.callback_query: await update.callback_query.edit_message_text(txt, reply_markup=kb)
+    else: await update.message.reply_text(txt, reply_markup=kb)
 
-async def show_deposit_methods(message):
-    text = (
-        f"💳 DEPOSIT\n\n"
-        f"Minimum: {setting('min_deposit')} BDT\n"
-        f"Rate: 1 USD = {setting('rate')} BDT\n\n"
-        f"bKash: {setting('bkash')}\n"
-        f"Nagad: {setting('nagad')}\n"
-        f"Rocket: {setting('rocket')}\n\n"
-        f"{setting('deposit_instructions')}\n\n"
-        "প্রথমে bKash / Nagad / Rocket লিখে পাঠান। উদাহরণ: bkash"
-    )
-    await message.reply_text(text, reply_markup=main_keyboard())
+# --- ADMIN ---
+async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id): await update.message.reply_text("❌ Admin Only!"); return
+    kb=InlineKeyboardMarkup([
+        [InlineKeyboardButton("📦 Products",callback_data="adm_products")],
+        [InlineKeyboardButton("➕ Add Product",callback_data="adm_addprod"),InlineKeyboardButton("📥 Add Stock",callback_data="adm_addstock")],
+        [InlineKeyboardButton("👥 Users",callback_data="adm_users"),InlineKeyboardButton("💰 Deposit Requests",callback_data="adm_deps")],
+        [InlineKeyboardButton("💸 Add Balance",callback_data="adm_addbal"),InlineKeyboardButton("📢 Broadcast",callback_data="adm_broadcast")],
+        [InlineKeyboardButton("💳 Payment Numbers",callback_data="adm_payments")],
+        [InlineKeyboardButton("📢 Channel Settings",callback_data="adm_channel")],
+        [InlineKeyboardButton("⚙️ Settings: Rate / Support / Welcome",callback_data="adm_settings")],
+        [InlineKeyboardButton("🛡️ Admins",callback_data="adm_admins"),InlineKeyboardButton("📊 Stats",callback_data="adm_stats")],
+    ])
+    cur.execute("SELECT COUNT(*) FROM users"); uc=cur.fetchone()[0]
+    cur.execute("SELECT COUNT(*) FROM deposits WHERE status='pending'"); pc=cur.fetchone()[0]
+    await update.message.reply_text(f"🛡️ ADMIN PANEL\n👥 Users: {uc}\n⏳ Pending: {pc}\n💱 Rate: {RATE()}\n📱 bKash: {BKASH()} | Nagad: {NAGAD()}\n📢 Channel: {CHANNEL()}", reply_markup=kb)
 
-async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    uid = update.effective_user.id
-    data = q.data
+async def admin_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query; await q.answer(); d=q.data
+    if d=="adm_products":
+        cur.execute("SELECT * FROM products WHERE parent=0"); rows=cur.fetchall()
+        kb=[]
+        for r in rows:
+            cur.execute("SELECT COUNT(*) FROM stock WHERE product_id=? AND sold=0",(r[0],)); s=cur.fetchone()[0]
+            kb.append([InlineKeyboardButton(f"{'✅' if r[4] else '❌'} {r[1]} | {r[2]}$ | Stock:{s}",callback_data=f"adm_prod_{r[0]}")])
+        kb.append([InlineKeyboardButton("🔙 Admin",callback_data="adm_back")])
+        await q.edit_message_text("📦 Products:", reply_markup=InlineKeyboardMarkup(kb))
+    elif d.startswith("adm_prod_"):
+        pid=int(d[9:]); cur.execute("SELECT * FROM products WHERE id=?",(pid,)); r=cur.fetchone()
+        kb=[[InlineKeyboardButton("✏️ দাম Change",callback_data=f"adm_price_{pid}"),InlineKeyboardButton("👁️ Hide/Show",callback_data=f"adm_toggle_{pid}")],[InlineKeyboardButton("🗑️ Delete",callback_data=f"adm_delprod_{pid}")],[InlineKeyboardButton("🔙 Back",callback_data="adm_products")]]
+        await q.edit_message_text(f"📦 {r[1]}\nPrice: {r[2]}$\nDesc: {r[3]}", reply_markup=InlineKeyboardMarkup(kb))
+    elif d.startswith("adm_toggle_"):
+        pid=int(d[11:]); cur.execute("UPDATE products SET active=1-active WHERE id=?",(pid,)); conn.commit(); await q.edit_message_text("✅ Hide/Show Change হইছে! /admin")
+    elif d.startswith("adm_delprod_"):
+        cur.execute("DELETE FROM products WHERE id=?",(int(d[12:]),)); conn.commit(); await q.edit_message_text("✅ Deleted! /admin")
+    elif d=="adm_addprod":
+        context.user_data["wait"]="addprod"; await q.edit_message_text("➕ Add Product\nএইভাবে পাঠান:\n`নাম|দাম|বিবরণ`\nCancel: /cancel")
+    elif d=="adm_addstock":
+        cur.execute("SELECT * FROM products"); rows=cur.fetchall()
+        kb=[[InlineKeyboardButton(r[1],callback_data=f"adm_stock_{r[0]}")] for r in rows]
+        await q.edit_message_text("📥 কোন প্রোডাক্টে Stock দিবেন?", reply_markup=InlineKeyboardMarkup(kb))
+    elif d.startswith("adm_stock_"):
+        context.user_data["wait"]=f"addstock_{d[10:]}"; await q.edit_message_text("📥 Stock পাঠান, এক লাইনে একটা করে:\nCancel: /cancel")
+    elif d=="adm_users":
+        cur.execute("SELECT * FROM users ORDER BY id DESC LIMIT 10"); rows=cur.fetchall()
+        kb=[]
+        for r in rows: kb.append([InlineKeyboardButton(f"{r[1]} | {r[3]:.2f}$ | {'🚫' if r[6] else '✅'}",callback_data=f"adm_user_{r[0]}")])
+        kb.append([InlineKeyboardButton("🔙 Admin",callback_data="adm_back")])
+        await q.edit_message_text("👥 Last 10 Users:", reply_markup=InlineKeyboardMarkup(kb))
+    elif d.startswith("adm_user_"):
+        uid=int(d[9:]); cur.execute("SELECT * FROM users WHERE id=?",(uid,)); r=cur.fetchone()
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton("💸 + Balance",callback_data=f"adm_bal_{uid}"),InlineKeyboardButton("🚫 Ban/Unban",callback_data=f"adm_ban_{uid}")],[InlineKeyboardButton("🔙 Back",callback_data="adm_users")]])
+        await q.edit_message_text(f"👤 {r[1]}\nID: {r[0]}\nBalance: {r[3]:.3f}$\nSpent: {r[4]:.3f}$", reply_markup=kb)
+    elif d.startswith("adm_bal_"):
+        context.user_data["wait"]=f"addbal_{d[8:]}"; await q.edit_message_text("💸 কত $ দিবেন? শুধু সংখ্যা:\nCancel: /cancel")
+    elif d.startswith("adm_ban_"):
+        uid=int(d[8:]); cur.execute("UPDATE users SET banned=1-banned WHERE id=?",(uid,)); conn.commit(); await q.edit_message_text("✅ Ban Status Change হইছে! /admin")
+    elif d=="adm_deps":
+        cur.execute("SELECT * FROM deposits WHERE status='pending'"); rows=cur.fetchall()
+        if not rows: await q.edit_message_text("✅ কোনো Pending নাই।"); return
+        kb=[]
+        for r in rows: kb.append([InlineKeyboardButton(f"{r[2]} | {r[3]}৳ | {r[4]} | User:{r[1]}",callback_data=f"adm_dep_{r[0]}")])
+        await q.edit_message_text("💰 Pending:", reply_markup=InlineKeyboardMarkup(kb))
+    elif d.startswith("adm_dep_"):
+        did=int(d[8:]); cur.execute("SELECT * FROM deposits WHERE id=?",(did,)); r=cur.fetchone()
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve",callback_data=f"adm_approve_{did}"),InlineKeyboardButton("❌ Reject",callback_data=f"adm_reject_{did}")]])
+        await q.edit_message_text(f"💰 Deposit #{r[0]}\nUser: {r[1]}\nMethod: {r[2]}\nAmount: {r[3]}৳\nTrxID: {r[4]}", reply_markup=kb)
+    elif d.startswith("adm_approve_"):
+        did=int(d[12:]); cur.execute("SELECT * FROM deposits WHERE id=?",(did,)); r=cur.fetchone()
+        usd=r[3]/RATE(); cur.execute("UPDATE deposits SET status='approved' WHERE id=?",(did,)); cur.execute("UPDATE users SET balance=balance+? WHERE id=?",(usd,r[1])); conn.commit()
+        cur.execute("SELECT ref_by FROM users WHERE id=?",(r[1],)); ref=cur.fetchone()[0]
+        if ref:
+            cur.execute("SELECT COUNT(*) FROM deposits WHERE user_id=? AND status='approved'",(r[1],)); cnt=cur.fetchone()[0]
+            if cnt==1:
+                bonus=usd*REF_PCT()/100; cur.execute("UPDATE users SET balance=balance+? WHERE id=?",(bonus,ref)); conn.commit()
+        await q.edit_message_text("✅ Approved!")
+        try: await context.bot.send_message(r[1], f"✅ Deposit Approved! {usd:.3f}$ যোগ হইছে।")
+        except: pass
+    elif d.startswith("adm_reject_"):
+        did=int(d[11:]); cur.execute("UPDATE deposits SET status='rejected' WHERE id=?",(did,)); conn.commit(); await q.edit_message_text("❌ Rejected!")
+    elif d=="adm_addbal":
+        context.user_data["wait"]="admin_addbal_input"; await q.edit_message_text("💸 এইভাবে পাঠান:\n`UserID|Amount`\nCancel: /cancel")
+    elif d=="adm_broadcast":
+        context.user_data["wait"]="broadcast"; await q.edit_message_text("📢 Broadcast মেসেজ লিখুন:\nCancel: /cancel")
+    elif d=="adm_payments":
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton("🌸 bKash",callback_data="adm_set_bkash"),InlineKeyboardButton("🟠 Nagad",callback_data="adm_set_nagad")],[InlineKeyboardButton("🟣 Rocket",callback_data="adm_set_rocket"),InlineKeyboardButton("🟡 Binance",callback_data="adm_set_binance")],[InlineKeyboardButton("💰 Min Deposit",callback_data="adm_set_mindep"),InlineKeyboardButton("💱 Rate",callback_data="adm_set_rate")],[InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]])
+        await q.edit_message_text(f"💳 Payment Numbers\nbKash: {BKASH()}\nNagad: {NAGAD()}\nRocket: {ROCKET()}\nBinance: {BINANCE()}\nMin: {MIN_DEP()} ৳\nRate: {RATE()}", reply_markup=kb)
+    elif d=="adm_channel":
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton("📢 Channel Username",callback_data="adm_set_channel"),InlineKeyboardButton("🔗 Channel Link",callback_data="adm_set_channel_url")],[InlineKeyboardButton("🔛 Force Join On/Off",callback_data="adm_toggle_join")],[InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]])
+        await q.edit_message_text(f"📢 Channel Settings\nChannel: {CHANNEL()}\nLink: {CHANNEL_URL()}\nForce Join: {'ON' if FORCE_JOIN() else 'OFF'}", reply_markup=kb)
+    elif d=="adm_toggle_join":
+        set_set("force_join","0" if FORCE_JOIN() else "1"); await q.edit_message_text(f"✅ Force Join এখন {'OFF' if not FORCE_JOIN() else 'ON'}! /admin")
+    elif d=="adm_settings":
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton("💱 Rate",callback_data="adm_set_rate"),InlineKeyboardButton("📞 Support",callback_data="adm_set_support")],[InlineKeyboardButton("🎁 Referral %",callback_data="adm_set_ref"),InlineKeyboardButton("👋 Welcome Msg",callback_data="adm_set_welcome")],[InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]])
+        await q.edit_message_text(f"⚙️ Settings\nRate: {RATE()}\nSupport: {SUPPORT()}\nReferral: {REF_PCT()}%\nWelcome: {WELCOME()}", reply_markup=kb)
+    elif d=="adm_admins":
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Add Admin",callback_data="adm_add_admin")],[InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]])
+        await q.edit_message_text(f"🛡️ Admins: {get_admins()}", reply_markup=kb)
+    elif d=="adm_stats":
+        cur.execute("SELECT COUNT(*) FROM users"); uc=cur.fetchone()[0]
+        cur.execute("SELECT SUM(balance) FROM users"); tb=cur.fetchone()[0] or 0
+        cur.execute("SELECT COUNT(*) FROM orders"); oc=cur.fetchone()[0]
+        cur.execute("SELECT SUM(amount) FROM deposits WHERE status='approved'"); td=cur.fetchone()[0] or 0
+        await q.edit_message_text(f"📊 Stats\nUsers: {uc}\nTotal Balance: {tb:.2f}$\nOrders: {oc}\nDeposit Approved: {td:.2f}৳")
+    elif d=="adm_back": await admin_cmd(update, context)
+    elif d.startswith("adm_price_"):
+        context.user_data["wait"]=f"price_{d[10:]}"; await q.edit_message_text("✏️ নতুন দাম লিখেন:\nCancel: /cancel")
+    elif d=="adm_set_rate": context.user_data["wait"]="set_rate"; await q.edit_message_text("💱 নতুন Rate লিখেন:\nCancel: /cancel")
+    elif d=="adm_set_bkash": context.user_data["wait"]="set_bkash"; await q.edit_message_text("📱 নতুন bKash Number:\nCancel: /cancel")
+    elif d=="adm_set_nagad": context.user_data["wait"]="set_nagad"; await q.edit_message_text("📱 নতুন Nagad Number:\nCancel: /cancel")
+    elif d=="adm_set_rocket": context.user_data["wait"]="set_rocket"; await q.edit_message_text("📱 নতুন Rocket Number:\nCancel: /cancel")
+    elif d=="adm_set_binance": context.user_data["wait"]="set_binance"; await q.edit_message_text("🟡 নতুন Binance ID / Address:\nCancel: /cancel")
+    elif d=="adm_set_mindep": context.user_data["wait"]="set_mindep"; await q.edit_message_text("💰 নতুন Min Deposit (৳):\nCancel: /cancel")
+    elif d=="adm_set_support": context.user_data["wait"]="set_support"; await q.edit_message_text("📞 নতুন Support Username:\nCancel: /cancel")
+    elif d=="adm_set_ref": context.user_data["wait"]="set_ref"; await q.edit_message_text("🎁 নতুন Referral %:\nCancel: /cancel")
+    elif d=="adm_set_welcome": context.user_data["wait"]="set_welcome"; await q.edit_message_text("👋 নতুন Welcome মেসেজ লিখেন:\nCancel: /cancel")
+    elif d=="adm_set_channel": context.user_data["wait"]="set_channel"; await q.edit_message_text("📢 নতুন Channel Username (যেমন @MyChannel):\nCancel: /cancel")
+    elif d=="adm_set_channel_url": context.user_data["wait"]="set_channel_url"; await q.edit_message_text("🔗 নতুন Channel Link:\nCancel: /cancel")
+    elif d=="adm_add_admin": context.user_data["wait"]="add_admin"; await q.edit_message_text("🛡️ নতুন Admin এর User ID লিখেন:\nCancel: /cancel")
 
-    # User actions
-    if data.startswith("p_"):
-        try:
-            pid = int(data.split("_", 1)[1])
-        except ValueError:
-            return
-        p = one("SELECT * FROM products WHERE id=? AND active=1", (pid,))
-        if not p:
-            await q.message.reply_text("এই Product আর উপলব্ধ নেই।")
-            return
-        count = stock_count(pid)
-        if count < 1:
-            await q.message.reply_text("দুঃখিত, এই Product-এর Stock শেষ।")
-            return
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(str(n), callback_data=f"buy_{pid}_{n}") for n in (1, 2, 3)],
-            [InlineKeyboardButton("5", callback_data=f"buy_{pid}_5"),
-             InlineKeyboardButton("10", callback_data=f"buy_{pid}_10")]
-        ])
-        await q.message.reply_text(
-            f"{p['name']}\nদাম: ${p['price']:.4f} / unit\n"
-            f"Stock: {count}\nআপনার Balance: ${balance(uid):.4f}\nকতটি কিনবেন?",
-            reply_markup=kb
-        )
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query; await q.answer(); d=q.data
+    if d=="check_join":
+        if await is_joined(context.bot, q.from_user.id): await start(update, context)
+        else: await q.edit_message_text("❌ এখনো Join করেন নাই!", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📢 Join Channel",url=CHANNEL_URL())],[InlineKeyboardButton("✅ Check Again",callback_data="check_join")]]))
         return
-
-    if data.startswith("buy_"):
-        try:
-            _, pid_s, qty_s = data.split("_")
-            pid, qty = int(pid_s), int(qty_s)
-        except ValueError:
-            return
-        if qty < 1 or qty > 100:
-            await q.message.reply_text("Quantity সঠিক নয়।")
-            return
-        # Atomic stock reservation and balance deduction.
-        try:
-            db.execute("BEGIN IMMEDIATE")
-            p = db.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
-            u = db.execute("SELECT balance,banned FROM users WHERE user_id=?", (uid,)).fetchone()
-            if not p or not u or u["banned"]:
-                db.rollback()
-                await q.message.reply_text("অর্ডার করা যাচ্ছে না।")
-                return
-            total = float(p["price"]) * qty
-            if float(u["balance"]) + 1e-9 < total:
-                db.rollback()
-                await q.message.reply_text(f"Balance কম। প্রয়োজন ${total:.4f}; আছে ${float(u['balance']):.4f}")
-                return
-            items = db.execute(
-                "SELECT id,item FROM stock WHERE product_id=? AND used=0 ORDER BY id LIMIT ?",
-                (pid, qty)
-            ).fetchall()
-            if len(items) != qty:
-                db.rollback()
-                await q.message.reply_text("Stock পর্যাপ্ত নেই।")
-                return
-            for item in items:
-                db.execute("UPDATE stock SET used=1 WHERE id=? AND used=0", (item["id"],))
-            db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (total, uid))
-            delivered = "\n".join(item["item"] for item in items)
-            db.execute(
-                "INSERT INTO orders(user_id,product_name,quantity,total_usd,delivered) VALUES(?,?,?,?,?)",
-                (uid, p["name"], qty, total, delivered)
-            )
-            db.commit()
-        except Exception:
-            db.rollback()
-            log.exception("Purchase failed")
-            await q.message.reply_text("অর্ডার সম্পন্ন হয়নি। Admin-কে জানান।")
-            return
-        await q.message.reply_text(
-            f"✅ Order complete\nProduct: {p['name']}\nQuantity: {qty}\n"
-            f"Total: ${total:.4f}\n\nআপনার Proxy details:\n{delivered}"
-        )
-        return
-
-    if data == "cancel":
-        context.user_data.clear()
-        await q.message.reply_text("বাতিল করা হয়েছে।", reply_markup=main_keyboard())
-        return
-
-    # Admin-only actions below
-    if data.startswith("a_") or data.startswith("d_") or data.startswith("u_") or data.startswith("s_"):
-        if not is_admin(uid):
-            await q.message.reply_text("⛔ Admin access নেই।")
-            return
-
-    if data == "a_home":
-        await q.message.reply_text("👑 ADMIN CONTROL PANEL", reply_markup=admin_keyboard())
-        return
-    if data == "a_products":
-        rows = all_rows("SELECT * FROM products ORDER BY id DESC")
-        if not rows:
-            await q.message.reply_text("Product list খালি।")
-        for p in rows:
-            await q.message.reply_text(
-                f"ID: {p['id']} | {p['name']} | ${p['price']:.4f} | "
-                f"Stock: {stock_count(p['id'])} | {'Active' if p['active'] else 'Hidden'}",
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("Edit price/name", callback_data=f"a_edit_{p['id']}"),
-                     InlineKeyboardButton("Hide/Show", callback_data=f"a_toggle_{p['id']}")],
-                    [InlineKeyboardButton("Delete", callback_data=f"a_delete_{p['id']}")]
-                ])
-            )
-        return
-    if data == "a_add_product":
-        context.user_data["state"] = "add_product"
-        await q.message.reply_text("Product পাঠান এই format-এ:\nনাম|দাম (USD)\nউদাহরণ: Residential Proxy|2.50")
-        return
-    if data == "a_add_stock":
-        rows = all_rows("SELECT id,name FROM products WHERE active=1")
-        if not rows:
-            await q.message.reply_text("আগে Product যোগ করুন।")
-            return
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton(x["name"], callback_data=f"a_stock_{x['id']}")] for x in rows])
-        await q.message.reply_text("কোন Product-এ Stock যোগ করবেন?", reply_markup=kb)
-        return
-    if data.startswith("a_stock_"):
-        pid = int(data.rsplit("_", 1)[1])
-        context.user_data["state"] = f"add_stock:{pid}"
-        await q.message.reply_text("প্রতি লাইনে একটি Proxy দিন। শুধু বৈধ Proxy access details দিন।")
-        return
-    if data.startswith("a_edit_"):
-        pid = int(data.rsplit("_", 1)[1])
-        context.user_data["state"] = f"edit_product:{pid}"
-        await q.message.reply_text("নতুন নাম|দাম পাঠান। উদাহরণ: Residential Proxy|3.00")
-        return
-    if data.startswith("a_toggle_"):
-        pid = int(data.rsplit("_", 1)[1])
-        execute("UPDATE products SET active=1-active WHERE id=?", (pid,))
-        await q.message.reply_text("Product visibility পরিবর্তন হয়েছে।")
-        return
-    if data.startswith("a_delete_"):
-        pid = int(data.rsplit("_", 1)[1])
-        execute("DELETE FROM products WHERE id=?", (pid,))
-        await q.message.reply_text("Product এবং তার Stock মুছে ফেলা হয়েছে।")
-        return
-    if data == "a_deposits":
-        rows = all_rows("SELECT * FROM deposits WHERE status='pending' ORDER BY id")
-        if not rows:
-            await q.message.reply_text("Pending Deposit নেই।")
-            return
-        for d in rows:
-            text = (f"Deposit #{d['id']}\nUser: {d['user_id']}\nMethod: {d['method']}\n"
-                    f"Amount: {d['amount_bdt']} BDT\nTrxID: {d['trx_id']}")
-            kb = InlineKeyboardMarkup([[
-                InlineKeyboardButton("✅ Approve", callback_data=f"d_ok_{d['id']}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"d_no_{d['id']}")
-            ]])
-            await q.message.reply_text(text, reply_markup=kb)
-            if d["photo_file_id"]:
-                try:
-                    await context.bot.send_photo(ADMIN_ID, d["photo_file_id"], caption=f"Deposit #{d['id']} screenshot")
-                except Exception:
-                    log.exception("Could not resend deposit photo")
-        return
-    if data.startswith("d_ok_") or data.startswith("d_no_"):
-        approve = data.startswith("d_ok_")
-        did = int(data.rsplit("_", 1)[1])
-        try:
-            db.execute("BEGIN IMMEDIATE")
-            d = db.execute("SELECT * FROM deposits WHERE id=?", (did,)).fetchone()
-            if not d or d["status"] != "pending":
-                db.rollback()
-                await q.message.reply_text("এই Deposit আগে Review করা হয়েছে বা পাওয়া যায়নি।")
-                return
-            if approve:
-                rate = float(setting("rate"))
-                if rate <= 0:
-                    db.rollback()
-                    await q.message.reply_text("Settings-এ Rate ভুল আছে।")
-                    return
-                usd = float(d["amount_bdt"]) / rate
-                db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (usd, d["user_id"]))
-                db.execute("UPDATE deposits SET status='approved',reviewed_at=? WHERE id=?",
-                           (datetime.now(timezone.utc).isoformat(), did))
-                ref = db.execute("SELECT ref_by FROM users WHERE user_id=?", (d["user_id"],)).fetchone()
-                if ref and ref["ref_by"]:
-                    pct = max(0.0, float(setting("referral_pct")))
-                    bonus = usd * pct / 100.0
-                    db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (bonus, ref["ref_by"]))
-            else:
-                db.execute("UPDATE deposits SET status='rejected',reviewed_at=? WHERE id=?",
-                           (datetime.now(timezone.utc).isoformat(), did))
-                usd = 0
-                ref = None
-                bonus = 0
-            db.commit()
-        except Exception:
-            db.rollback()
-            log.exception("Deposit review failed")
-            await q.message.reply_text("Deposit review-তে সমস্যা হয়েছে।")
-            return
-        if approve:
-            await q.message.reply_text(f"✅ Deposit #{did} approved. Added ${usd:.4f}")
-            try:
-                await context.bot.send_message(d["user_id"], f"✅ Deposit approved. Balance-এ ${usd:.4f} যোগ হয়েছে।")
-            except Exception:
-                pass
-            if ref and ref["ref_by"] and bonus > 0:
-                try:
-                    await context.bot.send_message(ref["ref_by"], f"🎁 Referral bonus: ${bonus:.4f}")
-                except Exception:
-                    pass
-        else:
-            await q.message.reply_text(f"❌ Deposit #{did} rejected.")
-            try:
-                await context.bot.send_message(d["user_id"], f"❌ Deposit #{did} rejected হয়েছে। Support: {setting('support')}")
-            except Exception:
-                pass
-        return
-    if data == "a_users":
-        rows = all_rows("SELECT user_id,username,balance,banned FROM users ORDER BY created_at DESC LIMIT 20")
-        if not rows:
-            await q.message.reply_text("কোনো User নেই।")
-            return
-        for u in rows:
-            await q.message.reply_text(
-                f"ID: {u['user_id']}\nUsername: @{u['username'] or 'N/A'}\n"
-                f"Balance: ${u['balance']:.4f}\nBanned: {'Yes' if u['banned'] else 'No'}",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("Ban" if not u["banned"] else "Unban",
-                                         callback_data=f"u_ban_{u['user_id']}")
-                ]])
-            )
-        await q.message.reply_text("নির্দিষ্ট User-এর Balance পরিবর্তন করতে /setbalance USER_ID AMOUNT ব্যবহার করুন।")
-        return
-    if data.startswith("u_ban_"):
-        target = int(data.rsplit("_", 1)[1])
-        if target == ADMIN_ID:
-            await q.message.reply_text("Admin-কে Ban করা যাবে না।")
-            return
-        execute("UPDATE users SET banned=1-banned WHERE user_id=?", (target,))
-        u = user_row(target)
-        await q.message.reply_text("User status পরিবর্তন হয়েছে: " + ("Banned" if u and u["banned"] else "Unbanned"))
-        return
-    if data == "a_orders":
-        rows = all_rows("SELECT * FROM orders ORDER BY id DESC LIMIT 15")
-        if not rows:
-            await q.message.reply_text("কোনো Order নেই।")
-        for o in rows:
-            await q.message.reply_text(
-                f"Order #{o['id']} | User {o['user_id']}\n{o['product_name']} x{o['quantity']}\n"
-                f"Total: ${o['total_usd']:.4f}\nDate: {o['created_at']}"
-            )
-        return
-    if data == "a_broadcast":
-        context.user_data["state"] = "broadcast"
-        await q.message.reply_text("সব User-কে পাঠানোর Message লিখুন।")
-        return
-    if data == "a_stats":
-        users = one("SELECT COUNT(*) n FROM users")["n"]
-        orders = one("SELECT COUNT(*) n FROM orders")["n"]
-        deposits = one("SELECT COUNT(*) n FROM deposits WHERE status='pending'")["n"]
-        products = one("SELECT COUNT(*) n FROM products WHERE active=1")["n"]
-        await q.message.reply_text(f"📊 Statistics\nUsers: {users}\nOrders: {orders}\nPending deposits: {deposits}\nActive products: {products}")
-        return
-    if data == "a_settings":
-        text = (
-            "⚙️ SETTINGS\n"
-            f"Rate: {setting('rate')} BDT/USD\n"
-            f"bKash: {setting('bkash')}\nNagad: {setting('nagad')}\nRocket: {setting('rocket')}\n"
-            f"Min deposit: {setting('min_deposit')} BDT\nReferral: {setting('referral_pct')}%\n"
-            f"Support: {setting('support')}\nMaintenance: {setting('maintenance')}"
-        )
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Rate", callback_data="s_rate"),
-             InlineKeyboardButton("Min Deposit", callback_data="s_min_deposit")],
-            [InlineKeyboardButton("bKash", callback_data="s_bkash"),
-             InlineKeyboardButton("Nagad", callback_data="s_nagad")],
-            [InlineKeyboardButton("Rocket", callback_data="s_rocket"),
-             InlineKeyboardButton("Referral %", callback_data="s_referral_pct")],
-            [InlineKeyboardButton("Support", callback_data="s_support"),
-             InlineKeyboardButton("Welcome", callback_data="s_welcome")],
-            [InlineKeyboardButton("Deposit Instructions", callback_data="s_deposit_instructions"),
-             InlineKeyboardButton("Maintenance ON/OFF", callback_data="s_maintenance")]
-        ])
-        await q.message.reply_text(text, reply_markup=kb)
-        return
-    if data.startswith("s_"):
-        key = data[2:]
-        if key == "maintenance":
-            set_setting("maintenance", "0" if setting("maintenance") == "1" else "1")
-            await q.message.reply_text("Maintenance: " + setting("maintenance"))
-        else:
-            context.user_data["state"] = f"setting:{key}"
-            await q.message.reply_text(f"{key} এর নতুন Value পাঠান।")
-        return
-
-async def setbalance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-    if len(context.args) != 2:
-        await update.message.reply_text("ব্যবহার: /setbalance USER_ID AMOUNT\nউদাহরণ: /setbalance 123456789 2.5")
-        return
-    try:
-        target = int(context.args[0])
-        amount = float(context.args[1])
-        if amount < 0 or not user_row(target):
-            raise ValueError
-        execute("UPDATE users SET balance=? WHERE user_id=?", (amount, target))
-        await update.message.reply_text(f"User {target} balance set to ${amount:.4f}")
-        try:
-            await context.bot.send_message(target, f"Admin আপনার Balance ${amount:.4f} সেট করেছেন।")
-        except Exception:
-            pass
-    except ValueError:
-        await update.message.reply_text("সঠিক User ID ও non-negative amount দিন।")
+    if d.startswith("adm_"): await admin_cb(update, context); return
+    if await need_join(update, context): return
+    if d=="buy": await show_buy(update, context, 0)
+    elif d=="deposit": await show_deposit(update, context)
+    elif d=="back": await q.edit_message_text("🏠 Main Menu - নিচের মেনু থেকে বেছে নিন")
+    elif d.startswith("cat_"):
+        pid=int(d[4:]); cur.execute("SELECT * FROM products WHERE id=?",(pid,)); r=cur.fetchone()
+        cur.execute("SELECT COUNT(*) FROM stock WHERE product_id=? AND sold=0",(pid,)); s=cur.fetchone()[0]
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ Buy Now - {r[2]}$ (Stock:{s})",callback_data=f"buy_{pid}")],[InlineKeyboardButton("🔙 Back",callback_data="buy")]])
+        await q.edit_message_text(f"{r[3]}\nPrice: {r[2]}$\nStock: {s}", reply_markup=kb)
+    elif d.startswith("buy_"):
+        pid=int(d[4:]); cur.execute("SELECT * FROM products WHERE id=?",(pid,)); r=cur.fetchone()
+        u=get_user(q.from_user.id)
+        if u[3] < r[2]: await q.edit_message_text(f"❌ Balance কম!"); return
+        cur.execute("SELECT * FROM stock WHERE product_id=? AND sold=0 LIMIT 1",(pid,)); st=cur.fetchone()
+        if not st: await q.edit_message_text("❌ Stock শেষ!"); return
+        cur.execute("UPDATE stock SET sold=1 WHERE id=?",(st[0],)); cur.execute("UPDATE users SET balance=balance-?, spent=spent+? WHERE id=?",(r[2],r[2],q.from_user.id)); cur.execute("INSERT INTO orders(user_id,product,item,price) VALUES (?,?,?,?)",(q.from_user.id,r[1],st[2],r[2])); conn.commit()
+        await q.edit_message_text(f"✅ Order Done!\n{r[1]}\n📦 Item: `{st[2]}`")
+    elif d.startswith("dep_"):
+        m=d[4:].upper(); context.user_data["wait"]=f"deposit_amt_{m}"
+        nums={"BKASH":BKASH(),"NAGAD":NAGAD(),"ROCKET":ROCKET(),"BINANCE":BINANCE()}
+        await q.edit_message_text(f"💰 {m} — Deposit\nNumber: {nums.get(m)}\nRate: {RATE()} ৳ = 1 $\nMinimum: {MIN_DEP()} ৳\n\nAmount লিখুন:\nCancel: /cancel")
+    elif d=="referral":
+        u=get_user(q.from_user.id); cur.execute("SELECT COUNT(*) FROM users WHERE ref_by=?",(q.from_user.id,)); refs=cur.fetchone()[0]
+        await q.edit_message_text(f"🎁 Referral\nLink: https://t.me/{context.bot.username}?start=ref_{u[0]}\nTotal: {refs}\nBonus: {REF_PCT()}% প্রথম deposit-এ", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back",callback_data="back")]]))
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    user = update.effective_user
-    uid = user.id
-    ensure_user(user)
-    if user_row(uid)["banned"] and not is_admin(uid):
-        await msg.reply_text("⛔ আপনার অ্যাকাউন্ট সীমাবদ্ধ করা হয়েছে।")
+    txt=update.message.text or ""; wait=context.user_data.get("wait"); user=update.effective_user
+    if txt=="🛒 BUY PRODUCTS": await show_buy(update, context, 0); return
+    if txt=="💲 DEPOSIT": await show_deposit(update, context); return
+    if txt=="🌟 BALANCE":
+        u=get_user(user.id); await update.message.reply_text(f"🌟 Balance: {u[3]:.3f}$ · ~{u[3]*RATE():.0f}৳", reply_markup=main_kb()); return
+    if txt=="🛍️ ORDERS":
+        cur.execute("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 5",(user.id,)); rows=cur.fetchall()
+        await update.message.reply_text("🛍️ ORDERS\n" + ("\n".join([f"{r[2]} - {r[3]}" for r in rows]) if rows else "কোনো অর্ডার নেই।"), reply_markup=main_kb()); return
+    if txt=="🔗 REFERRAL":
+        u=get_user(user.id); await update.message.reply_text(f"🎁 Referral\nLink: https://t.me/{context.bot.username}?start=ref_{u[0]}", reply_markup=main_kb()); return
+    if txt=="✈️ SUPPORT": await update.message.reply_text(f"✈️ Support: {SUPPORT()}", reply_markup=main_kb()); return
+    if txt=="/cancel": context.user_data["wait"]=None; await update.message.reply_text("Cancelled ✅"); return
+    if not wait: return
+    # Admin settings
+    mapping={"set_rate":"rate","set_bkash":"bkash","set_nagad":"nagad","set_rocket":"rocket","set_binance":"binance","set_mindep":"min_dep","set_support":"support","set_ref":"ref_pct","set_welcome":"welcome","set_channel":"channel","set_channel_url":"channel_url"}
+    if wait in mapping and is_admin(user.id):
+        set_set(mapping[wait],txt); await update.message.reply_text(f"✅ Change হইছে: {txt}"); context.user_data["wait"]=None; return
+    if wait=="add_admin" and is_admin(user.id):
+        try: cur.execute("INSERT OR IGNORE INTO admins(id) VALUES (?)",(int(txt),)); conn.commit(); await update.message.reply_text("✅ Admin Added!"); context.user_data["wait"]=None
+        except: await update.message.reply_text("❌ শুধু ID দেন")
         return
-
-    # Admin workflow states
-    state = context.user_data.get("state")
-    if is_admin(uid) and state:
-        if state == "add_product":
-            try:
-                name, price_s = msg.text.split("|", 1)
-                price = float(price_s.strip())
-                if not name.strip() or price < 0:
-                    raise ValueError
-                execute("INSERT INTO products(name,price) VALUES(?,?)", (name.strip(), price))
-                context.user_data.pop("state", None)
-                await msg.reply_text("✅ Product যোগ হয়েছে।")
-            except ValueError:
-                await msg.reply_text("Format ভুল। লিখুন: Product Name|2.50")
-            return
-        if state.startswith("add_stock:"):
-            pid = int(state.split(":", 1)[1])
-            lines = [x.strip() for x in msg.text.splitlines() if x.strip()]
-            if not lines:
-                await msg.reply_text("কমপক্ষে একটি Stock line দিন।")
-                return
-            if not one("SELECT id FROM products WHERE id=?", (pid,)):
-                context.user_data.pop("state", None)
-                await msg.reply_text("Product পাওয়া যায়নি।")
-                return
-            db.executemany("INSERT INTO stock(product_id,item) VALUES(?,?)", [(pid, x) for x in lines])
-            db.commit()
-            context.user_data.pop("state", None)
-            await msg.reply_text(f"✅ {len(lines)} টি Proxy Stock যোগ হয়েছে।")
-            return
-        if state.startswith("edit_product:"):
-            pid = int(state.split(":", 1)[1])
-            try:
-                name, price_s = msg.text.split("|", 1)
-                price = float(price_s.strip())
-                if price < 0 or not name.strip():
-                    raise ValueError
-                execute("UPDATE products SET name=?,price=? WHERE id=?", (name.strip(), price, pid))
-                context.user_data.pop("state", None)
-                await msg.reply_text("✅ Product আপডেট হয়েছে।")
-            except ValueError:
-                await msg.reply_text("Format: নতুন নাম|দাম")
-            return
-        if state.startswith("setting:"):
-            key = state.split(":", 1)[1]
-            allowed = {"rate", "min_deposit", "bkash", "nagad", "rocket",
-                       "referral_pct", "support", "welcome", "deposit_instructions"}
-            if key not in allowed:
-                context.user_data.pop("state", None)
-                await msg.reply_text("এই Setting পরিবর্তন করা যাবে না।")
-                return
-            if key in {"rate", "min_deposit", "referral_pct"}:
-                try:
-                    val = float(msg.text.strip())
-                    if val <= 0 and key != "referral_pct":
-                        raise ValueError
-                    if key == "referral_pct" and not 0 <= val <= 100:
-                        raise ValueError
-                except ValueError:
-                    await msg.reply_text("সঠিক সংখ্যা দিন।")
-                    return
-            set_setting(key, msg.text.strip())
-            context.user_data.pop("state", None)
-            await msg.reply_text(f"✅ {key} আপডেট হয়েছে।")
-            return
-        if state == "broadcast":
-            context.user_data.pop("state", None)
-            targets = all_rows("SELECT user_id FROM users WHERE banned=0")
-            sent = 0
-            for target in targets:
-                try:
-                    await context.bot.send_message(target["user_id"], msg.text)
-                    sent += 1
-                except Exception:
-                    pass
-            await msg.reply_text(f"Broadcast complete: {sent}/{len(targets)} sent.")
-            return
-
-    # Deposit flow: method -> amount -> TrxID -> screenshot
-    deposit = context.user_data.get("deposit")
-    if deposit:
-        step = deposit.get("step")
-        if step == "method":
-            method = msg.text.strip().lower()
-            if method not in {"bkash", "nagad", "rocket"}:
-                await msg.reply_text("শুধু bkash, nagad অথবা rocket লিখুন।")
-                return
-            deposit.update(method=method, step="amount")
-            await msg.reply_text("কত BDT Send Money করেছেন? শুধু Amount লিখুন।")
-            return
-        if step == "amount":
-            try:
-                amount = float(msg.text.strip())
-                if amount < float(setting("min_deposit")):
-                    await msg.reply_text(f"Minimum deposit {setting('min_deposit')} BDT।")
-                    return
-                if amount <= 0:
-                    raise ValueError
-                deposit.update(amount=amount, step="trx")
-                await msg.reply_text("এখন Transaction ID (TrxID) পাঠান।")
-            except ValueError:
-                await msg.reply_text("সঠিক Amount লিখুন, যেমন 200")
-            return
-        if step == "trx":
-            if len(msg.text.strip()) < 4:
-                await msg.reply_text("সঠিক TrxID পাঠান।")
-                return
-            deposit.update(trx=msg.text.strip(), step="photo")
-            await msg.reply_text("এখন Payment Screenshot ছবি হিসেবে পাঠান।")
-            return
-
-    if msg.text == "🛒 BUY PROXIES":
-        await send_products(msg)
-    elif msg.text == "💳 DEPOSIT":
-        context.user_data["deposit"] = {"step": "method"}
-        await show_deposit_methods(msg)
-    elif msg.text == "💰 BALANCE":
-        await msg.reply_text(f"আপনার Balance: ${balance(uid):.4f}", reply_markup=main_keyboard())
-    elif msg.text == "📦 MY ORDERS":
-        rows = all_rows("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,))
-        if not rows:
-            await msg.reply_text("এখনো কোনো Order নেই।", reply_markup=main_keyboard())
-        else:
-            text = "\n\n".join(
-                f"Order #{o['id']} | {o['product_name']} x{o['quantity']} | ${o['total_usd']:.4f}\n{o['created_at']}"
-                for o in rows
-            )
-            await msg.reply_text(text, reply_markup=main_keyboard())
-    elif msg.text == "🎁 REFERRAL":
-        me = await context.bot.get_me()
-        await msg.reply_text(
-            f"আপনার Referral Link:\nhttps://t.me/{me.username}?start={uid}\n"
-            f"Bonus: {setting('referral_pct')}% (প্রতিটি approved deposit-এ)",
-            reply_markup=main_keyboard()
-        )
-    elif msg.text == "🆘 SUPPORT":
-        await msg.reply_text(f"Support: {setting('support')}", reply_markup=main_keyboard())
-    else:
-        await msg.reply_text("Menu থেকে একটি অপশন বেছে নিন।", reply_markup=main_keyboard())
+    if wait=="addprod" and is_admin(user.id):
+        try: n,p,ds=[x.strip() for x in txt.split("|")]; cur.execute("INSERT INTO products(name,price,desc,parent) VALUES (?,?,?,0)",(n,float(p),ds)); conn.commit(); await update.message.reply_text(f"✅ Product Added: {n}"); context.user_data["wait"]=None
+        except: await update.message.reply_text("❌ ভুল! নাম|দাম|বিবরণ")
+        return
+    if wait.startswith("addstock_") and is_admin(user.id):
+        pid=int(wait.split("_")[1]); lines=[l.strip() for l in txt.split("\n") if l.strip()]
+        for l in lines: cur.execute("INSERT INTO stock(product_id,item) VALUES (?,?)",(pid,l))
+        conn.commit(); await update.message.reply_text(f"✅ {len(lines)} টা Stock Added!"); context.user_data["wait"]=None; return
+    if wait.startswith("addbal_") and is_admin(user.id):
+        try: uid=int(wait.split("_")[1]); amt=float(txt); cur.execute("UPDATE users SET balance=balance+? WHERE id=?",(amt,uid)); conn.commit(); await update.message.reply_text(f"✅ {amt}$ Added!"); context.user_data["wait"]=None
+        except: await update.message.reply_text("❌ শুধু সংখ্যা দেন")
+        return
+    if wait=="admin_addbal_input" and is_admin(user.id):
+        try:
+            uid, amt = [x.strip() for x in txt.split("|")]; cur.execute("UPDATE users SET balance=balance+? WHERE id=?", (float(amt), int(uid))); conn.commit(); await update.message.reply_text(f"✅ {amt}$ Added to {uid}"); context.user_data["wait"]=None
+        except: await update.message.reply_text("❌ UserID|Amount")
+        return
+    if wait.startswith("price_") and is_admin(user.id):
+        try: pid=int(wait.split("_")[1]); cur.execute("UPDATE products SET price=? WHERE id=?",(float(txt),pid)); conn.commit(); await update.message.reply_text("✅ দাম Change হইছে!"); context.user_data["wait"]=None
+        except: await update.message.reply_text("❌ শুধু সংখ্যা দেন")
+        return
+    if wait=="broadcast" and is_admin(user.id):
+        cur.execute("SELECT id FROM users"); rows=cur.fetchall(); ok=0
+        for (uid,) in rows:
+            try: await context.bot.send_message(uid, f"📢 {txt}"); ok+=1
+            except: pass
+        await update.message.reply_text(f"✅ {ok} জনকে পাঠানো হইছে!"); context.user_data["wait"]=None; return
+    if wait.startswith("deposit_amt_"):
+        m=wait.split("_")[2]
+        try: amt=float(txt)
+        except: await update.message.reply_text("❌ শুধু সংখ্যা দেন"); return
+        if amt<MIN_DEP(): await update.message.reply_text(f"❌ Minimum {MIN_DEP()} ৳!"); return
+        context.user_data["wait"]=f"deposit_proof_{m}_{amt}"
+        await update.message.reply_text(f"✅ Amount: {amt} ৳\nScreenshot পাঠান, caption-এ TrxID লিখে দিন।")
+        return
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    deposit = context.user_data.get("deposit")
-    if not deposit or deposit.get("step") != "photo":
-        await update.message.reply_text("Deposit Screenshot জমা দিতে আগে 💳 DEPOSIT চাপুন।")
-        return
-    photo_id = update.message.photo[-1].file_id
-    d = deposit
-    execute(
-        "INSERT INTO deposits(user_id,method,amount_bdt,trx_id,photo_file_id) VALUES(?,?,?,?,?)",
-        (uid, d["method"], d["amount"], d["trx"], photo_id)
-    )
-    did = one("SELECT last_insert_rowid() id")["id"]
-    context.user_data.pop("deposit", None)
-    await update.message.reply_text(
-        f"✅ Deposit Request জমা হয়েছে।\nRequest ID: #{did}\nAdmin review করলে Balance যোগ হবে।",
-        reply_markup=main_keyboard()
-    )
-    caption = (
-        f"💳 New Deposit #{did}\nUser: {uid}\nMethod: {d['method']}\n"
-        f"Amount: {d['amount']} BDT\nTrxID: {d['trx']}"
-    )
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Approve", callback_data=f"d_ok_{did}"),
-        InlineKeyboardButton("❌ Reject", callback_data=f"d_no_{did}")
-    ]])
-    try:
-        await context.bot.send_photo(ADMIN_ID, photo_id, caption=caption, reply_markup=kb)
-    except Exception:
-        log.exception("Could not notify admin about deposit")
-        await context.bot.send_message(ADMIN_ID, caption, reply_markup=kb)
+    wait=context.user_data.get("wait"); user=update.effective_user
+    if wait and wait.startswith("deposit_proof_"):
+        parts=wait.split("_"); m=parts[2]; amt=float(parts[3]); trx=(update.message.caption or "No TrxID").strip()
+        photo=update.message.photo[-1].file_id
+        cur.execute("INSERT INTO deposits(user_id,method,amount,trxid,photo) VALUES (?,?,?,?,?)",(user.id,m,amt,trx,photo)); conn.commit()
+        await update.message.reply_text("✅ Deposit Request পাঠানো হইছে! Admin Approve করলেই Balance পাবেন।")
+        try: await context.bot.send_message(ADMIN_ID, f"💰 New Deposit!\nUser: {user.id}\nMethod: {m}\nAmount: {amt}৳\nTrxID: {trx}")
+        except: pass
+        context.user_data["wait"]=None
 
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    log.exception("Unhandled bot error", exc_info=context.error)
-
-async def run_bot():
-    """Run PTB without Application.run_polling(), avoiding nested event-loop issues."""
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("admin", admin_command))
-    app.add_handler(CommandHandler("setbalance", setbalance_command))
-    app.add_handler(CallbackQueryHandler(callback_handler))
-    app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
-    app.add_error_handler(error_handler)
-
-    await app.initialize()
-    await app.start()
-    if app.updater is None:
-        raise RuntimeError("Telegram Updater is unavailable. Check python-telegram-bot installation.")
-
-    try:
-        await app.updater.start_polling(drop_pending_updates=True)
-        log.info("Bot is running. Polling started successfully.")
-        # Keep the Render worker alive until the process is stopped.
-        await asyncio.Event().wait()
-    finally:
-        log.info("Stopping Telegram bot...")
-        if app.updater and app.updater.running:
-            await app.updater.stop()
-        if app.running:
-            await app.stop()
-        await app.shutdown()
+async def post_init(app_bot):
+    await app_bot.bot.set_my_commands([BotCommand("start","Open shop"),BotCommand("admin","Admin Panel")])
 
 def main():
-    asyncio.run(run_bot())
-
-if __name__ == "__main__":
-    main()
+    threading.Thread(target=run_flask, daemon=True).start()
+    loop=asyncio.new_event_loop(); asyncio.set_event_loop(loop)
+    app_bot=Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app_bot.add_handler(CommandHandler("start", start))
+    app_bot.add_handler(CommandHandler("admin", admin_cmd))
+    app_bot.add_handler(CallbackQueryHandler(button_handler))
+    app_bot.add_handler(MessageHandler(filters.PHOTO, photo_handler))
+    app_bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    print("Bot Running..."); app_bot.run_polling()
+if __name__=="__main__": main()
