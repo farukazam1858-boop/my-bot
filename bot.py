@@ -947,6 +947,12 @@ def main():
     application.add_handler(MessageHandler(filters.PHOTO,user_photo_guard))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,user_message_guard))
     log.info("Bot polling started.")
+    # Python 3.14 no longer creates a default event loop automatically.
+    # python-telegram-bot 21.x run_polling() expects one to exist.
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     application.run_polling(drop_pending_updates=True)
 
 async def cancel_cmd(update,context):
