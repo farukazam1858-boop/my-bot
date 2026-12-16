@@ -118,6 +118,15 @@ def init_db():
             conn.execute("INSERT OR IGNORE INTO admins(user_id) VALUES (?)", (OWNER_ID,))
         conn.commit()
 
+    # Remove password/token fields from existing mail-product stock records.
+    mail_rows = db_all("SELECT s.id,s.item,p.name FROM stock s JOIN products p ON p.id=s.product_id")
+    for row in mail_rows:
+        pname = (row["name"] or "").lower()
+        if any(word in pname for word in ("mail", "gmail", "outlook", "hotmail")):
+            safe_email = safe_email_from_stock(row["item"])
+            if safe_email and safe_email != row["item"]:
+                db_exec("UPDATE stock SET item=? WHERE id=?", (safe_email, row["id"]))
+
     if not db_one("SELECT id FROM products LIMIT 1"):
         tops = [
             ("VPN",1.20,"🛡️ Premium VPN"),
@@ -177,6 +186,14 @@ def log_admin(uid, action):
 
 def money(v):
     return f"{float(v):.3f}"
+
+def safe_email_from_stock(raw):
+    """Return only the email address; never expose password/token fields."""
+    import re
+    first = (raw or "").strip().split("|", 1)[0].strip()
+    if len(first) <= 254 and re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", first):
+        return first
+    return ""
 
 def main_kb():
     return ReplyKeyboardMarkup([
@@ -662,8 +679,40 @@ async def user_callback(update,context):
         await q.edit_message_text(f"🎁 Referral Program\n\n🔗 https://t.me/{context.bot.username}?start=ref_{u['id']}\n👥 Total referrals: {refs}\n🎁 Bonus: {ref_pct()}% — বন্ধুর প্রথম approved deposit-এ",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Share link",url=f"https://t.me/share/url?url=https://t.me/{context.bot.username}?start=ref_{u['id']}")],[InlineKeyboardButton("🔙 Back",callback_data="back")]]))
     elif d=="orders":
         rows=db_all("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",(q.from_user.id,))
-        text="🛍️ ORDERS\n\n"+"\n".join([f"{r['product']} — {r['item']} — ${r['price']:.3f}" for r in rows]) if rows else "🛍️ কোনো অর্ডার নেই।"
-        await q.edit_message_text(text,reply_markup=back_kb())
+        if not rows:
+            await q.edit_message_text("🛍️ কোনো অর্ডার নেই।",reply_markup=back_kb()); return
+        kb=[]
+        for r in rows:
+            email=safe_email_from_stock(r["item"])
+            label=f"#{r['id']} {r['product']} — ${r['price']:.3f}"
+            if email: label += f" — {email[:24]}"
+            kb.append([InlineKeyboardButton(label[:60],callback_data=f"order_details_{r['id']}")])
+        kb.append([InlineKeyboardButton("🔙 Back",callback_data="back")])
+        await q.edit_message_text("🛍️ MY ORDERS\nনিচের অর্ডার থেকে বিস্তারিত দেখুন:",reply_markup=InlineKeyboardMarkup(kb))
+    elif d.startswith("order_email_"):
+        oid=int(d.rsplit("_",1)[1])
+        order=db_one("SELECT item FROM orders WHERE id=? AND user_id=?",(oid,q.from_user.id))
+        email=safe_email_from_stock(order["item"]) if order else ""
+        if email:
+            await q.answer("Email পাঠানো হয়েছে।")
+            await q.message.reply_text(f"📧 Email Address\n```{email}```",parse_mode="Markdown")
+        else:
+            await q.answer("এই অর্ডারে Email Address পাওয়া যায়নি।",show_alert=True)
+        return
+    elif d.startswith("order_details_"):
+        oid=int(d.rsplit("_",1)[1])
+        order=db_one("SELECT product,item,price FROM orders WHERE id=? AND user_id=?",(oid,q.from_user.id))
+        if not order:
+            await q.edit_message_text("অর্ডারটি পাওয়া যায়নি।",reply_markup=back_kb("orders")); return
+        email=safe_email_from_stock(order["item"])
+        details=(f"📦 {order['product']}\n💰 Price: ${order['price']:.3f}\n" +
+                 (f"📧 Email: {email}\n\n" if email else "") +
+                 "\n🔐 নিরাপত্তার জন্য Password, Refresh Token বা Mailbox Access Token এখানে দেখানো হয় না।\n" +
+                 "নিজের অনুমোদিত অ্যাকাউন্টে সরাসরি সাইন ইন করে প্রয়োজনীয় তথ্য নিজে যাচাই করুন।")
+        await q.edit_message_text(details,reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📧 Email Copy / View",callback_data=f"order_email_{oid}")],
+            [InlineKeyboardButton("🔙 My Orders",callback_data="orders")]
+        ]))
     elif d.startswith("cat_"):
         pid=int(d[4:]); p=db_one("SELECT * FROM products WHERE id=? AND active=1",(pid,))
         if not p: await q.edit_message_text("এই Product এখন available নয়।"); return
@@ -693,9 +742,22 @@ async def user_callback(update,context):
                 conn.rollback(); await q.edit_message_text("❌ Stock শেষ! Admin-কে জানান।"); return
             conn.execute("UPDATE stock SET sold=1 WHERE id=?",(st["id"],))
             conn.execute("UPDATE users SET balance=balance-?,spent=spent+? WHERE id=?",(p["price"],p["price"],q.from_user.id))
-            conn.execute("INSERT INTO orders(user_id,product,item,price) VALUES(?,?,?,?)",(q.from_user.id,p["name"],st["item"],p["price"]))
+            # Store only the non-secret email identifier in order history.
+            safe_email=safe_email_from_stock(st["item"])
+            conn.execute("INSERT INTO orders(user_id,product,item,price) VALUES(?,?,?,?)",(q.from_user.id,p["name"],safe_email,p["price"]))
+            order_id=conn.execute("SELECT last_insert_rowid() id").fetchone()["id"]
             conn.commit()
-        await q.edit_message_text(f"✅ Order Done!\n\n📦 {p['name']}\nItem: `{st['item']}`\n💰 Remaining Balance: ${u['balance']-p['price']:.3f}")
+        result_text=(f"✅ Purchase Successful!\n━━━━━━━━━━━━━━━━━━\n"
+                     f"📦 Product: {p['name']}\n💰 Charged: ${p['price']:.3f}\n")
+        if safe_email:
+            result_text += f"\n📧 Email: `{safe_email}`\n"
+        result_text += f"\n💰 Remaining Balance: ${u['balance']-p['price']:.3f}\n\n"
+        result_text += "🔐 Password/Refresh Token বা Mailbox Access Token বট দেখায় বা সংগ্রহ করে না।"
+        await q.edit_message_text(result_text,parse_mode="Markdown",reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📧 Email Copy / View",callback_data=f"order_email_{order_id}")],
+            [InlineKeyboardButton("📋 Product Details",callback_data=f"order_details_{order_id}")],
+            [InlineKeyboardButton("🛍️ My Orders",callback_data="orders")]
+        ]))
     elif d.startswith("dep_"):
         method=d[4:].upper()
         if method not in ("BKASH","NAGAD","ROCKET","BINANCE"): return
@@ -755,8 +817,16 @@ async def text_handler(update,context):
     if txt=="🌟 BALANCE": await balance_cmd(update,context); return
     if txt=="🛍️ ORDERS":
         rows=db_all("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",(user.id,))
-        text="🛍️ ORDERS\n\n"+"\n".join([f"{r['product']} — {r['item']} — ${r['price']:.3f}" for r in rows]) if rows else "🛍️ কোনো অর্ডার নেই।"
-        await update.message.reply_text(text,reply_markup=main_kb()); return
+        if not rows:
+            await update.message.reply_text("🛍️ কোনো অর্ডার নেই।",reply_markup=main_kb()); return
+        kb=[]
+        for r in rows:
+            email=safe_email_from_stock(r["item"])
+            label=f"#{r['id']} {r['product']} — ${r['price']:.3f}"
+            if email: label += f" — {email[:24]}"
+            kb.append([InlineKeyboardButton(label[:60],callback_data=f"order_details_{r['id']}")])
+        await update.message.reply_text("🛍️ MY ORDERS\nনিচের অর্ডার থেকে বিস্তারিত দেখুন:",reply_markup=InlineKeyboardMarkup(kb))
+        return
     if txt=="🔗 REFERRAL":
         u=get_user(user.id)
         refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(user.id,))["c"]
@@ -818,9 +888,19 @@ async def text_handler(update,context):
             await update.message.reply_text(f"✅ Product added: {name}"); context.user_data["wait"]=None; return
         if wait.startswith("addstock_"):
             pid=int(wait.split("_",1)[1])
+            product=db_one("SELECT name FROM products WHERE id=?",(pid,))
+            if not product: raise ValueError()
             lines=[x.strip() for x in txt.splitlines() if x.strip()]
-            for line in lines: db_exec("INSERT INTO stock(product_id,item) VALUES(?,?)",(pid,line))
-            await update.message.reply_text(f"✅ {len(lines)} stock item(s) added."); context.user_data["wait"]=None; return
+            is_mail=any(word in (product["name"] or "").lower() for word in ("mail","gmail","outlook","hotmail"))
+            added=0
+            for line in lines:
+                # For mail products, retain only the email address, never passwords/tokens.
+                if is_mail:
+                    line=safe_email_from_stock(line)
+                    if not line:
+                        continue
+                db_exec("INSERT INTO stock(product_id,item) VALUES(?,?)",(pid,line)); added+=1
+            await update.message.reply_text(f"✅ {added} stock item(s) added.\nMail stock-এ শুধু Email Address রাখা হয়েছে; password/token রাখা হয়নি."); context.user_data["wait"]=None; return
         if wait.startswith("price_"):
             pid=int(wait.split("_",1)[1]); v=float(txt)
             if v<0: raise ValueError()
