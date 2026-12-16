@@ -7,7 +7,8 @@ from contextlib import contextmanager
 from flask import Flask, jsonify
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
-    ReplyKeyboardMarkup, KeyboardButton, BotCommand
+    ReplyKeyboardMarkup, KeyboardButton, BotCommand,
+    BotCommandScopeDefault, BotCommandScopeChat
 )
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
@@ -113,6 +114,9 @@ def init_db():
         order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
         if "created_at" not in order_cols:
             conn.execute("ALTER TABLE orders ADD COLUMN created_at TEXT")
+        # Remove only the old hard-coded channel defaults; admin may configure new values.
+        conn.execute("UPDATE settings SET v='' WHERE k='channel_username' AND v='@DGT_STR_SHOP_UPDATE'")
+        conn.execute("UPDATE settings SET v='' WHERE k='channel_link' AND v='https://t.me/DGT_STR_SHOP_UPDATE'")
         # Existing owner remains the primary admin.
         if OWNER_ID:
             conn.execute("INSERT OR IGNORE INTO admins(user_id) VALUES (?)", (OWNER_ID,))
@@ -198,7 +202,7 @@ def safe_email_from_stock(raw):
 def main_kb():
     return ReplyKeyboardMarkup([
         [KeyboardButton("🛒 BUY PRODUCTS")],
-        [KeyboardButton("📧 ACTIVE GMAIL"), KeyboardButton("🔗 TOKEN CODE")],
+        [KeyboardButton("📧 ACTIVE GMAIL"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"))],
         [KeyboardButton("💲 DEPOSIT"), KeyboardButton("🌟 BALANCE")],
         [KeyboardButton("🛍️ ORDERS"), KeyboardButton("🔗 REFERRAL")],
         [KeyboardButton("✈️ SUPPORT")]
@@ -208,13 +212,13 @@ def back_kb(data="back"):
     return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back",callback_data=data)]])
 
 def channel_name():
-    return setting("channel_username", "@DGT_STR_SHOP_UPDATE").strip()
+    return setting("channel_username", "").strip()
 
 def channel_link():
-    return setting("channel_link", "https://t.me/DGT_STR_SHOP_UPDATE").strip()
+    return setting("channel_link", "").strip()
 
 def force_join():
-    return setting("force_join", "1") == "1"
+    return setting("force_join", "0") == "1"
 
 def support():
     return setting("support", "@Faruk_Azam").strip()
@@ -347,7 +351,8 @@ def admin_menu():
         [InlineKeyboardButton("💳 Payment Settings",callback_data="adm_payments"),InlineKeyboardButton("📢 Channel Settings",callback_data="adm_channel")],
         [InlineKeyboardButton("⚙️ General Settings",callback_data="adm_settings"),InlineKeyboardButton("🛡️ Admins",callback_data="adm_admins")],
         [InlineKeyboardButton("🧾 Orders",callback_data="adm_orders"),InlineKeyboardButton("📊 Stats",callback_data="adm_stats")],
-        [InlineKeyboardButton("🔧 Maintenance",callback_data="adm_maintenance"),InlineKeyboardButton("📜 Admin Logs",callback_data="adm_logs")]
+        [InlineKeyboardButton("🔧 Maintenance",callback_data="adm_maintenance"),InlineKeyboardButton("📜 Admin Logs",callback_data="adm_logs")],
+        [InlineKeyboardButton("🔗 Menu & Button Links",callback_data="adm_menu_links")]
     ])
 
 async def admin_cmd(update,context):
@@ -575,6 +580,27 @@ async def admin_callback(q,context):
         log_admin(uid,"Deleted force-join channel settings")
         await q.edit_message_text("✅ বাধ্যতামূলক Channel মুছে দেওয়া হয়েছে এবং Force Join OFF করা হয়েছে।",reply_markup=back_kb("adm_channel"))
 
+    elif d=="adm_menu_links":
+        await q.edit_message_text(
+            f"🔗 Menu & Button Links\n\nTOKEN CODE label: {setting('token_code_label','🔗 TOKEN CODE')}\nTOKEN CODE URL: {setting('token_code_url','Not set')}",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Change Button Name",callback_data="adm_token_label")],
+                [InlineKeyboardButton("🌐 Set / Change URL",callback_data="adm_token_url")],
+                [InlineKeyboardButton("🗑 Clear URL",callback_data="adm_token_clear")],
+                [InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]
+            ])
+        )
+    elif d=="adm_token_label":
+        context.user_data["wait"]="set_token_code_label"
+        await q.edit_message_text("নতুন বাটনের নাম লিখুন।\n/cancel")
+    elif d=="adm_token_url":
+        context.user_data["wait"]="set_token_code_url"
+        await q.edit_message_text("TOKEN CODE বাটনের URL পাঠান (https:// দিয়ে শুরু)।\n/cancel")
+    elif d=="adm_token_clear":
+        set_setting("token_code_url","")
+        log_admin(uid,"Cleared TOKEN CODE URL")
+        await q.edit_message_text("✅ TOKEN CODE URL মুছে ফেলা হয়েছে।",reply_markup=back_kb("adm_menu_links"))
+
     elif d=="adm_settings":
         await q.edit_message_text(
             f"⚙️ General Settings\nRate: {rate()} ৳ = 1 $\nSupport: {support()}\nReferral: {ref_pct()}%\nWelcome: {setting('welcome','Default')}",
@@ -608,6 +634,10 @@ async def admin_callback(q,context):
             await q.edit_message_text("Owner admin remove করা যাবে না।"); return
         db_exec("DELETE FROM admins WHERE user_id=?",(target,))
         log_admin(uid,f"Removed admin {target}")
+        try:
+            await context.bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=target))
+        except Exception:
+            log.exception("Could not reset command menu for removed admin %s", target)
         await q.edit_message_text("✅ Admin removed.",reply_markup=back_kb("adm_admins"))
 
     elif d=="adm_stats":
@@ -795,7 +825,7 @@ async def photo_handler(update,context):
     await update.message.reply_text("✅ Deposit Request পাঠানো হয়েছে। Admin যাচাই করে Approve করলে Balance যোগ হবে।",reply_markup=main_kb())
     for admin in db_all("SELECT user_id FROM admins"):
         try:
-            await context.bot.send_photo(admin["user_id"],photo,caption=f"💰 New Deposit #{did}\nUser: {user.id}\nMethod: {method}\nAmount: {amount} {currency}\nTrxID: {trx}\n/admin → Deposit Requests")
+            await context.bot.send_photo(admin["user_id"],photo,caption=f"💰 New Deposit #{did}\nUser: {user.id}\nMethod: {method}\nAmount: {amount} {currency}\nTrxID: {trx}\nAdmin Panel → Deposit Requests")
         except Exception:
             pass
 
@@ -810,9 +840,16 @@ async def text_handler(update,context):
     if txt=="📧 ACTIVE GMAIL":
         r=db_one("SELECT id FROM products WHERE name='Gmail OTP'")
         await show_buy(update,context,r["id"] if r else 0); return
-    if txt=="🔗 TOKEN CODE":
-        context.user_data["wait"]="safe_mail_request"
-        await update.message.reply_text("📧 Mail support request লিখুন। Password, token বা OTP পাঠাবেন না।\n/cancel"); return
+    if txt==setting("token_code_label", "🔗 TOKEN CODE"):
+        target_url=setting("token_code_url","").strip()
+        if target_url.startswith(("https://","http://")):
+            await update.message.reply_text(
+                "🔗 Link খুলতে নিচের বাটনে চাপ দিন।",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Link",url=target_url)]])
+            )
+        else:
+            await update.message.reply_text("⚠️ এই বাটনের URL এখনো Admin Panel থেকে সেট করা হয়নি।")
+        return
     if txt=="💲 DEPOSIT": await show_deposit(update,context); return
     if txt=="🌟 BALANCE": await balance_cmd(update,context); return
     if txt=="🛍️ ORDERS":
@@ -838,7 +875,7 @@ async def text_handler(update,context):
     if not wait: return
 
     admin=is_admin(user.id)
-    if wait.startswith(("set_","addprod","addsub_","addstock_","price_","editprod_","addbal_","deductbal_","admin_addbal_input","broadcast","add_admin")) and not admin:
+    if wait.startswith(("set_","addprod","addsub_","addstock_","price_","editprod_","addbal_","deductbal_","admin_addbal_input","broadcast","add_admin","set_token_code_label","set_token_code_url")) and not admin:
         context.user_data["wait"]=None
         await update.message.reply_text("❌ Admin only."); return
 
@@ -851,6 +888,18 @@ async def text_handler(update,context):
             v=float(txt)
             if not 0<=v<=100: raise ValueError()
             set_setting("ref_pct",v); await update.message.reply_text("✅ Referral % updated."); context.user_data["wait"]=None; return
+        if wait=="set_token_code_label":
+            label=txt.strip()
+            if not label or len(label)>40: raise ValueError()
+            set_setting("token_code_label",label)
+            await update.message.reply_text("✅ TOKEN CODE বাটনের নাম আপডেট হয়েছে।")
+            context.user_data["wait"]=None; return
+        if wait=="set_token_code_url":
+            if not txt.startswith(("https://","http://")): raise ValueError()
+            set_setting("token_code_url",txt)
+            log_admin(user.id,"Updated TOKEN CODE URL")
+            await update.message.reply_text("✅ TOKEN CODE URL আপডেট হয়েছে।")
+            context.user_data["wait"]=None; return
         if wait=="set_support":
             set_setting("support",txt); await update.message.reply_text("✅ Support updated."); context.user_data["wait"]=None; return
         if wait=="set_welcome":
@@ -875,6 +924,14 @@ async def text_handler(update,context):
             if target<=0: raise ValueError()
             db_exec("INSERT OR IGNORE INTO admins(user_id) VALUES(?)",(target,))
             log_admin(user.id,f"Added admin {target}")
+            try:
+                await context.bot.set_my_commands(
+                    [BotCommand("start","Open shop / main menu"), BotCommand("balance","My balance"),
+                     BotCommand("support","Support"), BotCommand("admin","Admin panel")],
+                    scope=BotCommandScopeChat(chat_id=target)
+                )
+            except Exception:
+                log.exception("Could not set command menu for new admin %s", target)
             await update.message.reply_text(f"✅ Admin added: {target}")
             context.user_data["wait"]=None; return
         if wait=="addprod" or wait.startswith("addsub_"):
@@ -1003,12 +1060,20 @@ async def user_photo_guard(update,context):
     await photo_handler(update,context)
 
 async def post_init(application):
-    await application.bot.set_my_commands([
+    user_commands = [
         BotCommand("start","Open shop / main menu"),
         BotCommand("balance","My balance"),
-        BotCommand("support","Support"),
-        BotCommand("admin","Admin panel")
-    ])
+        BotCommand("support","Support")
+    ]
+    admin_commands = user_commands + [BotCommand("admin","Admin panel")]
+    await application.bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
+    for row in db_all("SELECT user_id FROM admins"):
+        try:
+            await application.bot.set_my_commands(
+                admin_commands, scope=BotCommandScopeChat(chat_id=int(row["user_id"]))
+            )
+        except Exception:
+            log.exception("Could not set admin command scope for %s", row["user_id"])
 
 def main():
     if not BOT_TOKEN:
