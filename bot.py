@@ -114,7 +114,8 @@ def init_db():
             product_id TEXT PRIMARY KEY, name TEXT, full_name TEXT, category TEXT,
             api_price REAL NOT NULL DEFAULT 0, sell_price REAL,
             stock INTEGER NOT NULL DEFAULT 0, manual INTEGER NOT NULL DEFAULT 0,
-            active INTEGER NOT NULL DEFAULT 1, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            active INTEGER NOT NULL DEFAULT 1, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            data_mb INTEGER, size_label TEXT
         );
         """)
         # Safe migration for databases created by the previous bot version.
@@ -126,6 +127,10 @@ def init_db():
         reseller_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reseller_products)")}
         if "category" not in reseller_cols:
             conn.execute("ALTER TABLE reseller_products ADD COLUMN category TEXT")
+        if "data_mb" not in reseller_cols:
+            conn.execute("ALTER TABLE reseller_products ADD COLUMN data_mb INTEGER")
+        if "size_label" not in reseller_cols:
+            conn.execute("ALTER TABLE reseller_products ADD COLUMN size_label TEXT")
         order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
         if "created_at" not in order_cols:
             conn.execute("ALTER TABLE orders ADD COLUMN created_at TEXT")
@@ -262,9 +267,9 @@ def api_request(method, path, payload=None):
 
 
 def reseller_price(row):
-    """Admin-set retail price; if unset, use the supplier's current BDT price."""
+    """Use admin retail price when set; otherwise add the default 10% markup."""
     value = row["sell_price"]
-    return float(row["api_price"] if value is None else value)
+    return round(float(row["api_price"] if value is not None else row["api_price"] * 1.10), 2)
 
 
 async def sync_reseller_products():
@@ -283,14 +288,21 @@ async def sync_reseller_products():
             price = round(float(item.get("price") or 0), 2)
             stock = max(0, int(item.get("stock") or 0))
             manual = 1 if item.get("manual") else 0
+            raw_mb = item.get("data_mb")
+            try:
+                data_mb = int(float(raw_mb)) if raw_mb not in (None, "") else None
+            except (TypeError, ValueError):
+                data_mb = None
+            size_label = str(item.get("size") or "")[:80]
             conn.execute("""
-                INSERT INTO reseller_products(product_id,name,full_name,category,api_price,sell_price,stock,manual)
-                VALUES(?,?,?,?,?,NULL,?,?)
+                INSERT INTO reseller_products(product_id,name,full_name,category,api_price,sell_price,stock,manual,data_mb,size_label)
+                VALUES(?,?,?,?,?,NULL,?,?,?,?)
                 ON CONFLICT(product_id) DO UPDATE SET
                     name=excluded.name, full_name=excluded.full_name, category=excluded.category,
                     api_price=excluded.api_price, stock=excluded.stock,
-                    manual=excluded.manual, updated_at=CURRENT_TIMESTAMP
-            """, (pid, name, full_name, category, price, stock, manual))
+                    manual=excluded.manual, data_mb=excluded.data_mb, size_label=excluded.size_label,
+                    updated_at=CURRENT_TIMESTAMP
+            """, (pid, name, full_name, category, price, stock, manual, data_mb, size_label))
         conn.commit()
     return len(products)
 
@@ -314,9 +326,9 @@ async def show_reseller_products(q):
         title = (r["full_name"] or r["name"])[:32]
         kb.append([InlineKeyboardButton(
             f"{title} · ৳{price:.2f} · Stock {stock_text}",
-            callback_data=f"api_cat_{r['product_id']}", style="primary"
+            callback_data=f"api_cat_{r['product_id']}"
         )])
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data="buy", style="danger")])
+    kb.append([InlineKeyboardButton("🔙 Back", callback_data="buy")])
     await q.edit_message_text("🌐 RESELLER API PRODUCTS\n\nপণ্য নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -329,13 +341,12 @@ def safe_email_from_stock(raw):
     return ""
 
 def main_kb():
-    # Restore the previously working Telegram button colors.
     return ReplyKeyboardMarkup([
-        [KeyboardButton("🛒 BUY PRODUCTS", style="primary")],
-        [KeyboardButton("📧 ACTIVE GMAIL", style="success"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"), style="primary")],
-        [KeyboardButton("💲 DEPOSIT", style="success"), KeyboardButton("🌟 BALANCE", style="primary")],
-        [KeyboardButton("🛍️ ORDERS", style="primary"), KeyboardButton("🔗 REFERRAL", style="primary")],
-        [KeyboardButton("✈️ SUPPORT", style="primary")]
+        [KeyboardButton("🛒 BUY PRODUCTS")],
+        [KeyboardButton("📧 ACTIVE GMAIL"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"))],
+        [KeyboardButton("💲 DEPOSIT"), KeyboardButton("🌟 BALANCE")],
+        [KeyboardButton("🛍️ ORDERS"), KeyboardButton("🔗 REFERRAL")],
+        [KeyboardButton("✈️ SUPPORT")]
     ], resize_keyboard=True)
 
 def back_kb(data="back"):
@@ -477,6 +488,63 @@ API_MAIL_GROUPS = {
 }
 
 
+def api_data_size_mb(row):
+    """Read data size from the API field first, then product labels."""
+    value = row["data_mb"] if "data_mb" in row.keys() else None
+    try:
+        if value not in (None, "") and int(float(value)) > 0:
+            return int(float(value))
+    except (TypeError, ValueError):
+        pass
+    import re
+    hay = " ".join(str(row[k] or "") for k in ("name", "full_name", "category", "size_label")).lower()
+    match = re.search(r"(?<!\d)(\d+(?:\.\d+)?)\s*(mb|m|gb|g)\b", hay)
+    if not match:
+        return None
+    amount = float(match.group(1))
+    return int(amount * (1024 if match.group(2) in ("gb", "g") else 1))
+
+
+def api_size_label(size_mb):
+    if size_mb is None:
+        return "📦 Other / Size not specified"
+    if size_mb >= 1024 and size_mb % 1024 == 0:
+        return f"📦 {size_mb // 1024} GB"
+    return f"📦 {size_mb} MB"
+
+
+async def show_api_size_group(q, category, size_key):
+    rows = api_rows_for_category(category)
+    selected = [r for r in rows if (str(api_data_size_mb(r)) if api_data_size_mb(r) is not None else "other") == size_key]
+    if not selected:
+        await q.edit_message_text("এই ডেটা সাইজের পণ্য এখন স্টকে নেই।", reply_markup=back_kb("buy"))
+        return
+    kb = []
+    for r in selected:
+        price = reseller_price(r)
+        stock_text = "Manual" if r["manual"] else str(r["stock"])
+        title = (r["full_name"] or r["name"])[:28]
+        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}")])
+    parent = db_one("SELECT id FROM products WHERE lower(name)=lower(?) AND parent=0 LIMIT 1", (category,))
+    back_id = parent["id"] if parent else 0
+    kb.append([InlineKeyboardButton(f"🔙 Back to {category}", callback_data=f"cat_{back_id}")])
+    await q.edit_message_text(f"{api_size_label(api_data_size_mb(selected[0]))} {category}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
+
+
+def api_size_group_keyboard(category, rows):
+    groups = {}
+    for row in rows:
+        size = api_data_size_mb(row)
+        key = str(size) if size is not None else "other"
+        groups.setdefault(key, []).append(row)
+    kb = []
+    for key, group_rows in sorted(groups.items(), key=lambda item: (item[0] == "other", int(item[0]) if item[0] != "other" else 0)):
+        size = api_data_size_mb(group_rows[0])
+        label = api_size_label(size)
+        kb.append([InlineKeyboardButton(f"{label} ({len(group_rows)})", callback_data=f"api_size_{category.lower()}_{key}")])
+    return kb
+
+
 def api_rows_for_category(category_name):
     """Match supplier products to the existing customer-facing category buttons."""
     name = (category_name or "").lower()
@@ -507,8 +575,8 @@ async def show_api_mail_group(q, group):
         price = reseller_price(r)
         stock_text = "Manual" if r["manual"] else str(r["stock"])
         title = (r["full_name"] or r["name"])[:30]
-        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}", style="primary")])
-    kb.append([InlineKeyboardButton("🔙 Back to MAIL", callback_data="buy", style="danger")])
+        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}")])
+    kb.append([InlineKeyboardButton("🔙 Back to MAIL", callback_data="buy")])
     await q.edit_message_text(f"{API_MAIL_GROUPS.get(group, '📧 Mail')}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
 async def show_buy(update,context,parent=0):
@@ -518,16 +586,9 @@ async def show_buy(update,context,parent=0):
     icons={"VPN":"🛡️","Proxy":"🌐","Trusted Mail":"📧","Other Domain Mail":"📧","Recovery Added Mail":"📧","Gmail OTP":"📧","Outlook / Hotmail":"📧","Outlook Domain":"🌐","Facebook ID":"📘","Number":"☎️"}
     kb=[]
     for i in range(0,len(rows),2):
-        row_buttons = []
-        for r in rows[i:i+2]:
-            style = "success" if "facebook" in str(r["name"]).lower() else "primary"
-            row_buttons.append(InlineKeyboardButton(
-                f"{icons.get(r['name'],'📦')} {r['name']}",
-                callback_data=f"cat_{r['id']}", style=style
-            ))
-        kb.append(row_buttons)
+        kb.append([InlineKeyboardButton(f"{icons.get(r['name'],'📦')} {r['name']}",callback_data=f"cat_{r['id']}") for r in rows[i:i+2]])
     # No separate API menu: supplier products are shown inside their matching category.
-    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back", style="danger")])
+    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back")])
     title="🛍️ Buy Products" if parent==0 else f"📦 {db_one('SELECT name FROM products WHERE id=?',(parent,))['name']}"
     text=f"{title}\n──────────────────\n🌟 Your balance: ৳{u['balance']:.2f}\n👆 Select a category:"
     if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=InlineKeyboardMarkup(kb))
@@ -580,7 +641,7 @@ async def admin_callback(q,context):
         await q.edit_message_text(
             f"🌐 RESELLER API CONTROL\n\nImported products: {count}\n"
             f"API Key: {'Configured' if RESELLER_API_KEY else 'Not configured'}\n\n"
-            "Sync করলে supplier price ও stock আপডেট হবে; তোমার নির্ধারিত selling price অপরিবর্তিত থাকবে।",
+            "ডিফল্ট বিক্রির দাম = API দাম + ১০%। Admin চাইলে আলাদা দাম সেট করতে পারবে। Sync করলে supplier price ও stock আপডেট হবে।",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Sync API Products", callback_data="adm_api_sync")],
                 [InlineKeyboardButton("📦 Manage API Prices", callback_data="adm_api_list")],
@@ -631,7 +692,7 @@ async def admin_callback(q,context):
             f"Status: {'ON' if r['active'] else 'OFF'}",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("✏️ Set Selling Price", callback_data=f"adm_api_price_{pid}")],
-                [InlineKeyboardButton("♻️ Reset to API Price", callback_data=f"adm_api_reset_{pid}")],
+                [InlineKeyboardButton("♻️ Reset to API +10%", callback_data=f"adm_api_reset_{pid}")],
                 [InlineKeyboardButton("🙈 Hide" if r["active"] else "👁 Show", callback_data=f"adm_api_toggle_{pid}")],
                 [InlineKeyboardButton("🔙 Product List", callback_data="adm_api_list")]
             ])
@@ -643,7 +704,7 @@ async def admin_callback(q,context):
     elif d.startswith("adm_api_reset_"):
         pid = d[len("adm_api_reset_"):]
         db_exec("UPDATE reseller_products SET sell_price=NULL WHERE product_id=?", (pid,))
-        await q.edit_message_text("✅ Selling price আবার API-এর আসল দামে সেট হয়েছে।", reply_markup=back_kb("adm_api_list"))
+        await q.edit_message_text("✅ Selling price API দামের সঙ্গে ১০% যোগ করে সেট হয়েছে।", reply_markup=back_kb("adm_api_list"))
     elif d.startswith("adm_api_toggle_"):
         pid = d[len("adm_api_toggle_"):]
         db_exec("UPDATE reseller_products SET active=1-active WHERE product_id=?", (pid,))
@@ -999,6 +1060,12 @@ async def user_callback(update,context):
         if group not in API_MAIL_GROUPS:
             await q.edit_message_text("ভুল ক্যাটাগরি।", reply_markup=back_kb("buy")); return
         await show_api_mail_group(q, group)
+    elif d.startswith("api_size_"):
+        parts = d.split("_", 3)
+        if len(parts) != 4 or parts[2] not in ("vpn", "proxy"):
+            await q.edit_message_text("ভুল ক্যাটাগরি।", reply_markup=back_kb("buy")); return
+        category = parts[2].upper()
+        await show_api_size_group(q, category, parts[3])
     elif d.startswith("api_cat_"):
         pid = d[len("api_cat_"):]
         r = db_one("SELECT * FROM reseller_products WHERE product_id=? AND active=1", (pid,))
@@ -1183,7 +1250,7 @@ async def user_callback(update,context):
         children=db_all("SELECT * FROM products WHERE parent=? AND active=1",(pid,))
         api_matches = api_rows_for_category(p["name"])
         if children or api_matches:
-            kb=[[InlineKeyboardButton(f"📦 {s['name']} — ৳{s['price']:.2f}",callback_data=f"cat_{s['id']}", style="primary")] for s in children]
+            kb=[[InlineKeyboardButton(f"📦 {s['name']} — ৳{s['price']:.2f}",callback_data=f"cat_{s['id']}")] for s in children]
             if any(x in (p["name"] or "").lower() for x in ("mail", "gmail", "outlook", "hotmail", "email")):
                 pname = (p["name"] or "").lower()
                 specific_group = None
@@ -1205,7 +1272,7 @@ async def user_callback(update,context):
                         stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
                         kb.append([InlineKeyboardButton(
                             f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
-                            callback_data=f"api_cat_{api_product['product_id']}", style="primary"
+                            callback_data=f"api_cat_{api_product['product_id']}"
                         )])
                 else:
                     groups = []
@@ -1217,22 +1284,25 @@ async def user_callback(update,context):
                         group_rows = [r for r in api_matches if api_mail_group(r) == group]
                         kb.append([InlineKeyboardButton(
                             f"{API_MAIL_GROUPS[group]} ({len(group_rows)})",
-                            callback_data=f"api_group_{group}", style="success"
+                            callback_data=f"api_group_{group}"
                         )])
+            elif "vpn" in (p["name"] or "").lower() or "proxy" in (p["name"] or "").lower():
+                category = "VPN" if "vpn" in (p["name"] or "").lower() else "Proxy"
+                kb.extend(api_size_group_keyboard(category, api_matches))
             else:
                 for api_product in api_matches:
                     price = reseller_price(api_product)
                     stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
                     kb.append([InlineKeyboardButton(
                         f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
-                        callback_data=f"api_cat_{api_product['product_id']}", style="primary"
+                        callback_data=f"api_cat_{api_product['product_id']}"
                     )])
-            kb.append([InlineKeyboardButton("🔙 Back",callback_data="buy",style="danger")])
+            kb.append([InlineKeyboardButton("🔙 Back",callback_data="buy")])
             await q.edit_message_text(f"📦 {p['name']}\n\nপ্রোডাক্ট নির্বাচন করুন:",reply_markup=InlineKeyboardMarkup(kb)); return
         stock=db_one("SELECT COUNT(*) c FROM stock WHERE product_id=? AND sold=0",(pid,))["c"]
         await q.edit_message_text(f"{p['description']}\n\nPrice: ৳{p['price']:.2f}\nStock: {stock}",reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"✅ Buy Now — ৳{p['price']:.2f} (Stock:{stock})",callback_data=f"buy_{pid}", style="success")],
-            [InlineKeyboardButton("🔙 Back",callback_data="buy",style="danger")]
+            [InlineKeyboardButton(f"✅ Buy Now — ৳{p['price']:.2f} (Stock:{stock})",callback_data=f"buy_{pid}")],
+            [InlineKeyboardButton("🔙 Back",callback_data="buy")]
         ]))
     elif d.startswith("buy_"):
         pid=int(d[4:])
