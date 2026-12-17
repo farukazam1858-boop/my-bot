@@ -343,7 +343,7 @@ def safe_email_from_stock(raw):
 def main_kb():
     return ReplyKeyboardMarkup([
         [KeyboardButton("🛒 BUY PRODUCTS")],
-        [KeyboardButton("📧 ACTIVE GMAIL"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"))],
+        [KeyboardButton("👤 MY PROFILE"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"))],
         [KeyboardButton("💲 DEPOSIT"), KeyboardButton("🌟 BALANCE")],
         [KeyboardButton("🛍️ ORDERS"), KeyboardButton("🔗 REFERRAL")],
         [KeyboardButton("✈️ SUPPORT")]
@@ -451,12 +451,34 @@ async def show_support(update, context):
         await update.message.reply_text(text,reply_markup=InlineKeyboardMarkup(rows))
 
 async def show_profile(update, context):
-    uid=update.effective_user.id
-    u=get_user(uid)
-    refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(uid,))["c"]
-    text=f"👤 Your Account Profile\n──────────────────\n🆔 User ID: {uid}\n👤 Username: @{u['username'] or 'No Username'}\n💰 Balance: ৳{u['balance']:.2f}\n🎁 Total Referral: {refs}"
-    if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=back_kb())
-    else: await update.message.reply_text(text)
+    uid = update.effective_user.id
+    u = get_user(uid)
+    total_orders = db_one(
+        "SELECT COUNT(*) AS c FROM orders WHERE user_id=?", (uid,)
+    )["c"]
+    bdt_balance = float(u["balance"] or 0)
+    usd_balance = bdt_balance / rate() if rate() else 0
+    username = f"@{u['username']}" if u["username"] else "Not set"
+    display_name = u["name"] or update.effective_user.full_name or "User"
+
+    text = (
+        "👤 **My Profile**\\n"
+        "━━━━━━━━━━━━━━━━━━\\n"
+        f"👑 Name: **{display_name}**\\n"
+        f"⚙️ User ID: `{uid}`\\n"
+        f"🌐 Username: {username}\\n"
+        f"💵 Balance: **{bdt_balance:.2f} BDT ({usd_balance:.2f} USD)**\\n"
+        f"🗂️ Total Orders: **{total_orders}**\\n"
+        "━━━━━━━━━━━━━━━━━━"
+    )
+    if update.callback_query:
+        await update.callback_query.edit_message_text(
+            text, parse_mode="Markdown", reply_markup=back_kb()
+        )
+    else:
+        await update.message.reply_text(
+            text, parse_mode="Markdown", reply_markup=main_kb()
+        )
 
 def api_product_text(row):
     return " ".join(str(row[k] or "") for k in ("category", "name", "full_name")).lower()
@@ -532,6 +554,7 @@ async def show_api_size_group(q, category, size_key):
 
 
 def api_size_group_keyboard(category, rows):
+    """Legacy size groups for a whole category."""
     groups = {}
     for row in rows:
         size = api_data_size_mb(row)
@@ -541,8 +564,82 @@ def api_size_group_keyboard(category, rows):
     for key, group_rows in sorted(groups.items(), key=lambda item: (item[0] == "other", int(item[0]) if item[0] != "other" else 0)):
         size = api_data_size_mb(group_rows[0])
         label = api_size_label(size)
-        kb.append([InlineKeyboardButton(f"{label} ({len(group_rows)})", callback_data=f"api_size_{category.lower()}_{key}")])
+        kb.append([InlineKeyboardButton(f"🟩 {label} ({len(group_rows)})", callback_data=f"api_size_{category.lower()}_{key}")])
     return kb
+
+
+def api_name_group_keyboard(category, rows):
+    """Show each supplier product name separately under VPN or Proxy."""
+    groups = {}
+    for row in rows:
+        label = (row["name"] or row["full_name"] or "Unnamed product").strip()
+        groups.setdefault(label, []).append(row)
+    kb = []
+    for label, group_rows in sorted(groups.items(), key=lambda item: item[0].lower()):
+        # The first product ID is a stable key for this API name group.
+        pid = group_rows[0]["product_id"]
+        kb.append([InlineKeyboardButton(
+            f"🟦 {label[:42]} ({len(group_rows)})",
+            callback_data=f"api_name_{pid}"
+        )])
+    return kb
+
+
+def api_rows_for_name(category, product_name):
+    return [r for r in api_rows_for_category(category)
+            if (r["name"] or r["full_name"] or "Unnamed product").strip() == product_name]
+
+
+def api_named_size_keyboard(representative, rows):
+    groups = {}
+    for row in rows:
+        size = api_data_size_mb(row)
+        key = str(size) if size is not None else "other"
+        groups.setdefault(key, []).append(row)
+    kb = []
+    for key, group_rows in sorted(groups.items(), key=lambda item: (item[0] == "other", int(item[0]) if item[0] != "other" else 0)):
+        kb.append([InlineKeyboardButton(
+            f"🟩 {api_size_label(api_data_size_mb(group_rows[0]))} ({len(group_rows)})",
+            callback_data=f"api_named_size_{representative}_{key}"
+        )])
+    return kb
+
+
+async def show_named_api_size(q, representative, size_key):
+    base = db_one("SELECT * FROM reseller_products WHERE product_id=? AND active=1", (representative,))
+    if not base:
+        await q.edit_message_text("এই API পণ্যটি আর available নেই।", reply_markup=back_kb("buy"))
+        return
+    category = "VPN" if "vpn" in api_product_text(base) else "Proxy"
+    product_name = (base["name"] or base["full_name"] or "Unnamed product").strip()
+    rows = api_rows_for_name(category, product_name)
+    rows = [r for r in rows if (str(api_data_size_mb(r)) if api_data_size_mb(r) is not None else "other") == size_key]
+    kb = []
+    for row in rows:
+        price = reseller_price(row)
+        stock_text = "Manual" if row["manual"] else str(row["stock"])
+        title = (row["full_name"] or row["name"])[:30]
+        kb.append([InlineKeyboardButton(f"🟪 {title} — ৳{price:.2f} · Stock {stock_text}", callback_data=f"api_cat_{row['product_id']}")])
+    kb.append([InlineKeyboardButton("🔙 Back to product name", callback_data=f"api_name_{representative}")])
+    await q.edit_message_text(f"{product_name} · {api_size_label(api_data_size_mb(rows[0])) if rows else size_key}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def show_named_api_group(q, representative):
+    base = db_one("SELECT * FROM reseller_products WHERE product_id=? AND active=1", (representative,))
+    if not base:
+        await q.edit_message_text("এই API পণ্যটি আর available নেই।", reply_markup=back_kb("buy"))
+        return
+    category = "VPN" if "vpn" in api_product_text(base) else "Proxy"
+    product_name = (base["name"] or base["full_name"] or "Unnamed product").strip()
+    rows = api_rows_for_name(category, product_name)
+    kb = api_named_size_keyboard(representative, rows)
+    if not kb:
+        await q.edit_message_text("এই পণ্যের কোনো স্টক নেই।", reply_markup=back_kb("buy"))
+        return
+    parent = db_one("SELECT id FROM products WHERE lower(name)=lower(?) AND parent=0 LIMIT 1", (category,))
+    back_id = parent["id"] if parent else 0
+    kb.append([InlineKeyboardButton("🔙 Back to category", callback_data=f"cat_{back_id}" if back_id else "buy")])
+    await q.edit_message_text(f"🟦 {category} · {product_name}\n\nসাইজ নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
 
 def api_rows_for_category(category_name):
@@ -583,7 +680,7 @@ async def show_buy(update,context,parent=0):
     uid=update.effective_user.id
     u=get_user(uid)
     rows=db_all("SELECT * FROM products WHERE parent=? AND active=1 ORDER BY id",(parent,))
-    icons={"VPN":"🛡️","Proxy":"🌐","Trusted Mail":"📧","Other Domain Mail":"📧","Recovery Added Mail":"📧","Gmail OTP":"📧","Outlook / Hotmail":"📧","Outlook Domain":"🌐","Facebook ID":"📘","Number":"☎️"}
+    icons={"VPN":"🟦🛡️","Proxy":"🟩🌐","Trusted Mail":"🟪📧","Other Domain Mail":"🟪📧","Recovery Added Mail":"🟪📧","Gmail OTP":"🟪📧","Outlook / Hotmail":"🟪📧","Outlook Domain":"🟪🌐","Facebook ID":"🟦📘","Number":"🟧☎️"}
     kb=[]
     for i in range(0,len(rows),2):
         kb.append([InlineKeyboardButton(f"{icons.get(r['name'],'📦')} {r['name']}",callback_data=f"cat_{r['id']}") for r in rows[i:i+2]])
@@ -1060,6 +1157,13 @@ async def user_callback(update,context):
         if group not in API_MAIL_GROUPS:
             await q.edit_message_text("ভুল ক্যাটাগরি।", reply_markup=back_kb("buy")); return
         await show_api_mail_group(q, group)
+    elif d.startswith("api_name_"):
+        representative = d[len("api_name_"):]
+        await show_named_api_group(q, representative)
+    elif d.startswith("api_named_size_"):
+        payload = d[len("api_named_size_"):]
+        representative, size_key = payload.rsplit("_", 1)
+        await show_named_api_size(q, representative, size_key)
     elif d.startswith("api_size_"):
         parts = d.split("_", 3)
         if len(parts) != 4 or parts[2] not in ("vpn", "proxy"):
@@ -1288,7 +1392,7 @@ async def user_callback(update,context):
                         )])
             elif "vpn" in (p["name"] or "").lower() or "proxy" in (p["name"] or "").lower():
                 category = "VPN" if "vpn" in (p["name"] or "").lower() else "Proxy"
-                kb.extend(api_size_group_keyboard(category, api_matches))
+                kb.extend(api_name_group_keyboard(category, api_matches))
             else:
                 for api_product in api_matches:
                     price = reseller_price(api_product)
@@ -1385,9 +1489,9 @@ async def text_handler(update,context):
 
     # Main keyboard actions
     if txt=="🛒 BUY PRODUCTS": await show_buy(update,context,0); return
-    if txt=="📧 ACTIVE GMAIL":
-        r=db_one("SELECT id FROM products WHERE name='Gmail OTP'")
-        await show_buy(update,context,r["id"] if r else 0); return
+    if txt=="👤 MY PROFILE":
+        await show_profile(update, context)
+        return
     if txt==setting("token_code_label", "🔗 TOKEN CODE"):
         target_url=setting("token_code_url","").strip()
         if target_url.startswith(("https://","http://")):
