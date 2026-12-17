@@ -21,7 +21,8 @@ from telegram.ext import (
 
 # =========================================================
 # DIGITAL STORE SHOP - single-file bot
-# Requirements: python-telegram-bot==21.6, Flask
+# Requirements: python-telegram-bot>=22.7,<23, Flask
+# Telegram button background colors require Telegram clients updated after 9 Feb 2026.
 # Environment: BOT_TOKEN, ADMIN_ID, RESELLER_API_KEY, DB_PATH, PORT (optional)
 # =========================================================
 
@@ -114,8 +115,7 @@ def init_db():
             product_id TEXT PRIMARY KEY, name TEXT, full_name TEXT, category TEXT,
             api_price REAL NOT NULL DEFAULT 0, sell_price REAL,
             stock INTEGER NOT NULL DEFAULT 0, manual INTEGER NOT NULL DEFAULT 0,
-            active INTEGER NOT NULL DEFAULT 1, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            data_mb INTEGER, size_label TEXT
+            active INTEGER NOT NULL DEFAULT 1, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         """)
         # Safe migration for databases created by the previous bot version.
@@ -127,10 +127,6 @@ def init_db():
         reseller_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reseller_products)")}
         if "category" not in reseller_cols:
             conn.execute("ALTER TABLE reseller_products ADD COLUMN category TEXT")
-        if "data_mb" not in reseller_cols:
-            conn.execute("ALTER TABLE reseller_products ADD COLUMN data_mb INTEGER")
-        if "size_label" not in reseller_cols:
-            conn.execute("ALTER TABLE reseller_products ADD COLUMN size_label TEXT")
         order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
         if "created_at" not in order_cols:
             conn.execute("ALTER TABLE orders ADD COLUMN created_at TEXT")
@@ -267,9 +263,9 @@ def api_request(method, path, payload=None):
 
 
 def reseller_price(row):
-    """Use admin retail price when set; otherwise add the default 10% markup."""
+    """Admin-set retail price; if unset, use the supplier's current BDT price."""
     value = row["sell_price"]
-    return round(float(row["api_price"] if value is not None else row["api_price"] * 1.10), 2)
+    return float(row["api_price"] if value is None else value)
 
 
 async def sync_reseller_products():
@@ -288,21 +284,14 @@ async def sync_reseller_products():
             price = round(float(item.get("price") or 0), 2)
             stock = max(0, int(item.get("stock") or 0))
             manual = 1 if item.get("manual") else 0
-            raw_mb = item.get("data_mb")
-            try:
-                data_mb = int(float(raw_mb)) if raw_mb not in (None, "") else None
-            except (TypeError, ValueError):
-                data_mb = None
-            size_label = str(item.get("size") or "")[:80]
             conn.execute("""
-                INSERT INTO reseller_products(product_id,name,full_name,category,api_price,sell_price,stock,manual,data_mb,size_label)
-                VALUES(?,?,?,?,?,NULL,?,?,?,?)
+                INSERT INTO reseller_products(product_id,name,full_name,category,api_price,sell_price,stock,manual)
+                VALUES(?,?,?,?,?,NULL,?,?)
                 ON CONFLICT(product_id) DO UPDATE SET
                     name=excluded.name, full_name=excluded.full_name, category=excluded.category,
                     api_price=excluded.api_price, stock=excluded.stock,
-                    manual=excluded.manual, data_mb=excluded.data_mb, size_label=excluded.size_label,
-                    updated_at=CURRENT_TIMESTAMP
-            """, (pid, name, full_name, category, price, stock, manual, data_mb, size_label))
+                    manual=excluded.manual, updated_at=CURRENT_TIMESTAMP
+            """, (pid, name, full_name, category, price, stock, manual))
         conn.commit()
     return len(products)
 
@@ -341,13 +330,18 @@ def safe_email_from_stock(raw):
     return ""
 
 def main_kb():
+    # Full-button background colors: blue=primary, green=success, red=danger.
+    # Requires python-telegram-bot 22.7+ and a recent Telegram client.
     return ReplyKeyboardMarkup([
-        [KeyboardButton("🛒 BUY PRODUCTS")],
-        [KeyboardButton("👤 MY PROFILE"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"))],
-        [KeyboardButton("💲 DEPOSIT"), KeyboardButton("🌟 BALANCE")],
-        [KeyboardButton("🛍️ ORDERS"), KeyboardButton("🔗 REFERRAL")],
-        [KeyboardButton("✈️ SUPPORT")]
-    ], resize_keyboard=True)
+        [KeyboardButton("🛒 BUY PRODUCTS", style="primary")],
+        [KeyboardButton("📧 ACTIVE GMAIL", style="success"),
+         KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"), style="primary")],
+        [KeyboardButton("💲 DEPOSIT", style="success"),
+         KeyboardButton("🌟 BALANCE", style="primary")],
+        [KeyboardButton("🛍️ ORDERS", style="success"),
+         KeyboardButton("🔗 REFERRAL", style="primary")],
+        [KeyboardButton("✈️ SUPPORT", style="primary")]
+    ], resize_keyboard=True, is_persistent=True)
 
 def back_kb(data="back"):
     return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back",callback_data=data)]])
@@ -451,34 +445,12 @@ async def show_support(update, context):
         await update.message.reply_text(text,reply_markup=InlineKeyboardMarkup(rows))
 
 async def show_profile(update, context):
-    uid = update.effective_user.id
-    u = get_user(uid)
-    total_orders = db_one(
-        "SELECT COUNT(*) AS c FROM orders WHERE user_id=?", (uid,)
-    )["c"]
-    bdt_balance = float(u["balance"] or 0)
-    usd_balance = bdt_balance / rate() if rate() else 0
-    username = f"@{u['username']}" if u["username"] else "Not set"
-    display_name = u["name"] or update.effective_user.full_name or "User"
-
-    text = (
-        "👤 **My Profile**\\n"
-        "━━━━━━━━━━━━━━━━━━\\n"
-        f"👑 Name: **{display_name}**\\n"
-        f"⚙️ User ID: `{uid}`\\n"
-        f"🌐 Username: {username}\\n"
-        f"💵 Balance: **{bdt_balance:.2f} BDT ({usd_balance:.2f} USD)**\\n"
-        f"🗂️ Total Orders: **{total_orders}**\\n"
-        "━━━━━━━━━━━━━━━━━━"
-    )
-    if update.callback_query:
-        await update.callback_query.edit_message_text(
-            text, parse_mode="Markdown", reply_markup=back_kb()
-        )
-    else:
-        await update.message.reply_text(
-            text, parse_mode="Markdown", reply_markup=main_kb()
-        )
+    uid=update.effective_user.id
+    u=get_user(uid)
+    refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(uid,))["c"]
+    text=f"👤 Your Account Profile\n──────────────────\n🆔 User ID: {uid}\n👤 Username: @{u['username'] or 'No Username'}\n💰 Balance: ৳{u['balance']:.2f}\n🎁 Total Referral: {refs}"
+    if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=back_kb())
+    else: await update.message.reply_text(text)
 
 def api_product_text(row):
     return " ".join(str(row[k] or "") for k in ("category", "name", "full_name")).lower()
@@ -508,138 +480,6 @@ API_MAIL_GROUPS = {
     "domain_mail": "📧 Domain Mail",
     "other_mail": "📧 Other Mail",
 }
-
-
-def api_data_size_mb(row):
-    """Read data size from the API field first, then product labels."""
-    value = row["data_mb"] if "data_mb" in row.keys() else None
-    try:
-        if value not in (None, "") and int(float(value)) > 0:
-            return int(float(value))
-    except (TypeError, ValueError):
-        pass
-    import re
-    hay = " ".join(str(row[k] or "") for k in ("name", "full_name", "category", "size_label")).lower()
-    match = re.search(r"(?<!\d)(\d+(?:\.\d+)?)\s*(mb|m|gb|g)\b", hay)
-    if not match:
-        return None
-    amount = float(match.group(1))
-    return int(amount * (1024 if match.group(2) in ("gb", "g") else 1))
-
-
-def api_size_label(size_mb):
-    if size_mb is None:
-        return "📦 Other / Size not specified"
-    if size_mb >= 1024 and size_mb % 1024 == 0:
-        return f"📦 {size_mb // 1024} GB"
-    return f"📦 {size_mb} MB"
-
-
-async def show_api_size_group(q, category, size_key):
-    rows = api_rows_for_category(category)
-    selected = [r for r in rows if (str(api_data_size_mb(r)) if api_data_size_mb(r) is not None else "other") == size_key]
-    if not selected:
-        await q.edit_message_text("এই ডেটা সাইজের পণ্য এখন স্টকে নেই।", reply_markup=back_kb("buy"))
-        return
-    kb = []
-    for r in selected:
-        price = reseller_price(r)
-        stock_text = "Manual" if r["manual"] else str(r["stock"])
-        title = (r["full_name"] or r["name"])[:28]
-        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}")])
-    parent = db_one("SELECT id FROM products WHERE lower(name)=lower(?) AND parent=0 LIMIT 1", (category,))
-    back_id = parent["id"] if parent else 0
-    kb.append([InlineKeyboardButton(f"🔙 Back to {category}", callback_data=f"cat_{back_id}")])
-    await q.edit_message_text(f"{api_size_label(api_data_size_mb(selected[0]))} {category}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
-
-
-def api_size_group_keyboard(category, rows):
-    """Legacy size groups for a whole category."""
-    groups = {}
-    for row in rows:
-        size = api_data_size_mb(row)
-        key = str(size) if size is not None else "other"
-        groups.setdefault(key, []).append(row)
-    kb = []
-    for key, group_rows in sorted(groups.items(), key=lambda item: (item[0] == "other", int(item[0]) if item[0] != "other" else 0)):
-        size = api_data_size_mb(group_rows[0])
-        label = api_size_label(size)
-        kb.append([InlineKeyboardButton(f"🟩 {label} ({len(group_rows)})", callback_data=f"api_size_{category.lower()}_{key}")])
-    return kb
-
-
-def api_name_group_keyboard(category, rows):
-    """Show each supplier product name separately under VPN or Proxy."""
-    groups = {}
-    for row in rows:
-        label = (row["name"] or row["full_name"] or "Unnamed product").strip()
-        groups.setdefault(label, []).append(row)
-    kb = []
-    for label, group_rows in sorted(groups.items(), key=lambda item: item[0].lower()):
-        # The first product ID is a stable key for this API name group.
-        pid = group_rows[0]["product_id"]
-        kb.append([InlineKeyboardButton(
-            f"🟦 {label[:42]} ({len(group_rows)})",
-            callback_data=f"api_name_{pid}"
-        )])
-    return kb
-
-
-def api_rows_for_name(category, product_name):
-    return [r for r in api_rows_for_category(category)
-            if (r["name"] or r["full_name"] or "Unnamed product").strip() == product_name]
-
-
-def api_named_size_keyboard(representative, rows):
-    groups = {}
-    for row in rows:
-        size = api_data_size_mb(row)
-        key = str(size) if size is not None else "other"
-        groups.setdefault(key, []).append(row)
-    kb = []
-    for key, group_rows in sorted(groups.items(), key=lambda item: (item[0] == "other", int(item[0]) if item[0] != "other" else 0)):
-        kb.append([InlineKeyboardButton(
-            f"🟩 {api_size_label(api_data_size_mb(group_rows[0]))} ({len(group_rows)})",
-            callback_data=f"api_named_size_{representative}_{key}"
-        )])
-    return kb
-
-
-async def show_named_api_size(q, representative, size_key):
-    base = db_one("SELECT * FROM reseller_products WHERE product_id=? AND active=1", (representative,))
-    if not base:
-        await q.edit_message_text("এই API পণ্যটি আর available নেই।", reply_markup=back_kb("buy"))
-        return
-    category = "VPN" if "vpn" in api_product_text(base) else "Proxy"
-    product_name = (base["name"] or base["full_name"] or "Unnamed product").strip()
-    rows = api_rows_for_name(category, product_name)
-    rows = [r for r in rows if (str(api_data_size_mb(r)) if api_data_size_mb(r) is not None else "other") == size_key]
-    kb = []
-    for row in rows:
-        price = reseller_price(row)
-        stock_text = "Manual" if row["manual"] else str(row["stock"])
-        title = (row["full_name"] or row["name"])[:30]
-        kb.append([InlineKeyboardButton(f"🟪 {title} — ৳{price:.2f} · Stock {stock_text}", callback_data=f"api_cat_{row['product_id']}")])
-    kb.append([InlineKeyboardButton("🔙 Back to product name", callback_data=f"api_name_{representative}")])
-    await q.edit_message_text(f"{product_name} · {api_size_label(api_data_size_mb(rows[0])) if rows else size_key}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
-
-
-async def show_named_api_group(q, representative):
-    base = db_one("SELECT * FROM reseller_products WHERE product_id=? AND active=1", (representative,))
-    if not base:
-        await q.edit_message_text("এই API পণ্যটি আর available নেই।", reply_markup=back_kb("buy"))
-        return
-    category = "VPN" if "vpn" in api_product_text(base) else "Proxy"
-    product_name = (base["name"] or base["full_name"] or "Unnamed product").strip()
-    rows = api_rows_for_name(category, product_name)
-    kb = api_named_size_keyboard(representative, rows)
-    if not kb:
-        await q.edit_message_text("এই পণ্যের কোনো স্টক নেই।", reply_markup=back_kb("buy"))
-        return
-    parent = db_one("SELECT id FROM products WHERE lower(name)=lower(?) AND parent=0 LIMIT 1", (category,))
-    back_id = parent["id"] if parent else 0
-    kb.append([InlineKeyboardButton("🔙 Back to category", callback_data=f"cat_{back_id}" if back_id else "buy")])
-    await q.edit_message_text(f"🟦 {category} · {product_name}\n\nসাইজ নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
 
 def api_rows_for_category(category_name):
@@ -672,7 +512,7 @@ async def show_api_mail_group(q, group):
         price = reseller_price(r)
         stock_text = "Manual" if r["manual"] else str(r["stock"])
         title = (r["full_name"] or r["name"])[:30]
-        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}")])
+        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}", style="primary")])
     kb.append([InlineKeyboardButton("🔙 Back to MAIL", callback_data="buy")])
     await q.edit_message_text(f"{API_MAIL_GROUPS.get(group, '📧 Mail')}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -680,12 +520,16 @@ async def show_buy(update,context,parent=0):
     uid=update.effective_user.id
     u=get_user(uid)
     rows=db_all("SELECT * FROM products WHERE parent=? AND active=1 ORDER BY id",(parent,))
-    icons={"VPN":"🟦🛡️","Proxy":"🟩🌐","Trusted Mail":"🟪📧","Other Domain Mail":"🟪📧","Recovery Added Mail":"🟪📧","Gmail OTP":"🟪📧","Outlook / Hotmail":"🟪📧","Outlook Domain":"🟪🌐","Facebook ID":"🟦📘","Number":"🟧☎️"}
+    icons={"VPN":"🛡️","Proxy":"🌐","Trusted Mail":"📧","Other Domain Mail":"📧","Recovery Added Mail":"📧","Gmail OTP":"📧","Outlook / Hotmail":"📧","Outlook Domain":"🌐","Facebook ID":"📘","Number":"☎️"}
     kb=[]
     for i in range(0,len(rows),2):
-        kb.append([InlineKeyboardButton(f"{icons.get(r['name'],'📦')} {r['name']}",callback_data=f"cat_{r['id']}") for r in rows[i:i+2]])
+        kb.append([InlineKeyboardButton(
+            f"{icons.get(r['name'],'📦')} {r['name']}",
+            callback_data=f"cat_{r['id']}",
+            style=("success" if "facebook" in r['name'].lower() else "primary")
+        ) for r in rows[i:i+2]])
     # No separate API menu: supplier products are shown inside their matching category.
-    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back")])
+    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back",style="danger")])
     title="🛍️ Buy Products" if parent==0 else f"📦 {db_one('SELECT name FROM products WHERE id=?',(parent,))['name']}"
     text=f"{title}\n──────────────────\n🌟 Your balance: ৳{u['balance']:.2f}\n👆 Select a category:"
     if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=InlineKeyboardMarkup(kb))
@@ -738,7 +582,7 @@ async def admin_callback(q,context):
         await q.edit_message_text(
             f"🌐 RESELLER API CONTROL\n\nImported products: {count}\n"
             f"API Key: {'Configured' if RESELLER_API_KEY else 'Not configured'}\n\n"
-            "ডিফল্ট বিক্রির দাম = API দাম + ১০%। Admin চাইলে আলাদা দাম সেট করতে পারবে। Sync করলে supplier price ও stock আপডেট হবে।",
+            "Sync করলে supplier price ও stock আপডেট হবে; তোমার নির্ধারিত selling price অপরিবর্তিত থাকবে।",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Sync API Products", callback_data="adm_api_sync")],
                 [InlineKeyboardButton("📦 Manage API Prices", callback_data="adm_api_list")],
@@ -789,7 +633,7 @@ async def admin_callback(q,context):
             f"Status: {'ON' if r['active'] else 'OFF'}",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("✏️ Set Selling Price", callback_data=f"adm_api_price_{pid}")],
-                [InlineKeyboardButton("♻️ Reset to API +10%", callback_data=f"adm_api_reset_{pid}")],
+                [InlineKeyboardButton("♻️ Reset to API Price", callback_data=f"adm_api_reset_{pid}")],
                 [InlineKeyboardButton("🙈 Hide" if r["active"] else "👁 Show", callback_data=f"adm_api_toggle_{pid}")],
                 [InlineKeyboardButton("🔙 Product List", callback_data="adm_api_list")]
             ])
@@ -801,7 +645,7 @@ async def admin_callback(q,context):
     elif d.startswith("adm_api_reset_"):
         pid = d[len("adm_api_reset_"):]
         db_exec("UPDATE reseller_products SET sell_price=NULL WHERE product_id=?", (pid,))
-        await q.edit_message_text("✅ Selling price API দামের সঙ্গে ১০% যোগ করে সেট হয়েছে।", reply_markup=back_kb("adm_api_list"))
+        await q.edit_message_text("✅ Selling price আবার API-এর আসল দামে সেট হয়েছে।", reply_markup=back_kb("adm_api_list"))
     elif d.startswith("adm_api_toggle_"):
         pid = d[len("adm_api_toggle_"):]
         db_exec("UPDATE reseller_products SET active=1-active WHERE product_id=?", (pid,))
@@ -1157,19 +1001,6 @@ async def user_callback(update,context):
         if group not in API_MAIL_GROUPS:
             await q.edit_message_text("ভুল ক্যাটাগরি।", reply_markup=back_kb("buy")); return
         await show_api_mail_group(q, group)
-    elif d.startswith("api_name_"):
-        representative = d[len("api_name_"):]
-        await show_named_api_group(q, representative)
-    elif d.startswith("api_named_size_"):
-        payload = d[len("api_named_size_"):]
-        representative, size_key = payload.rsplit("_", 1)
-        await show_named_api_size(q, representative, size_key)
-    elif d.startswith("api_size_"):
-        parts = d.split("_", 3)
-        if len(parts) != 4 or parts[2] not in ("vpn", "proxy"):
-            await q.edit_message_text("ভুল ক্যাটাগরি।", reply_markup=back_kb("buy")); return
-        category = parts[2].upper()
-        await show_api_size_group(q, category, parts[3])
     elif d.startswith("api_cat_"):
         pid = d[len("api_cat_"):]
         r = db_one("SELECT * FROM reseller_products WHERE product_id=? AND active=1", (pid,))
@@ -1308,7 +1139,23 @@ async def user_callback(update,context):
     elif d=="referral":
         u=get_user(q.from_user.id)
         refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(q.from_user.id,))["c"]
-        await q.edit_message_text(f"🎁 Referral Program\n\n🔗 https://t.me/{context.bot.username}?start=ref_{u['id']}\n👥 Total referrals: {refs}\n🎁 Bonus: {ref_pct()}% — বন্ধুর প্রথম approved deposit-এ",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Share link",url=f"https://t.me/share/url?url=https://t.me/{context.bot.username}?start=ref_{u['id']}")],[InlineKeyboardButton("🔙 Back",callback_data="back")]]))
+        link=f"https://t.me/{context.bot.username}?start=ref_{u['id']}"
+        text=(
+            "🎁 <b>REFERRAL REWARDS</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "বন্ধুদের আপনার লিংক দিয়ে বট-এ আমন্ত্রণ জানান।\n\n"
+            f"👥 <b>আপনার রেফারেল:</b> {refs} জন\n"
+            f"💎 <b>রেফারেল বোনাস:</b> {ref_pct()}%\n"
+            "🎉 <b>বোনাস পাবেন:</b> বন্ধু প্রথম Deposit Approve হলে\n\n"
+            "🔗 <b>আপনার ব্যক্তিগত লিংক:</b>\n"
+            f"<code>{link}</code>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "লিংকটি বন্ধুদের সাথে শেয়ার করুন এবং বোনাস অর্জন করুন!"
+        )
+        await q.edit_message_text(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📤 বন্ধুদের সাথে শেয়ার করুন",url=f"https://t.me/share/url?url={link}",style="success")],
+            [InlineKeyboardButton("🔙 Main Menu",callback_data="back",style="primary")]
+        ]))
     elif d=="orders":
         rows=db_all("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",(q.from_user.id,))
         if not rows:
@@ -1390,9 +1237,6 @@ async def user_callback(update,context):
                             f"{API_MAIL_GROUPS[group]} ({len(group_rows)})",
                             callback_data=f"api_group_{group}"
                         )])
-            elif "vpn" in (p["name"] or "").lower() or "proxy" in (p["name"] or "").lower():
-                category = "VPN" if "vpn" in (p["name"] or "").lower() else "Proxy"
-                kb.extend(api_name_group_keyboard(category, api_matches))
             else:
                 for api_product in api_matches:
                     price = reseller_price(api_product)
@@ -1489,9 +1333,9 @@ async def text_handler(update,context):
 
     # Main keyboard actions
     if txt=="🛒 BUY PRODUCTS": await show_buy(update,context,0); return
-    if txt=="👤 MY PROFILE":
-        await show_profile(update, context)
-        return
+    if txt=="📧 ACTIVE GMAIL":
+        r=db_one("SELECT id FROM products WHERE name='Gmail OTP'")
+        await show_buy(update,context,r["id"] if r else 0); return
     if txt==setting("token_code_label", "🔗 TOKEN CODE"):
         target_url=setting("token_code_url","").strip()
         if target_url.startswith(("https://","http://")):
@@ -1521,7 +1365,24 @@ async def text_handler(update,context):
     if txt=="🔗 REFERRAL":
         u=get_user(user.id)
         refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(user.id,))["c"]
-        await update.message.reply_text(f"🎁 Referral\nhttps://t.me/{context.bot.username}?start=ref_{u['id']}\nTotal: {refs}\nBonus: {ref_pct()}% প্রথম approved deposit-এ",reply_markup=main_kb()); return
+        link=f"https://t.me/{context.bot.username}?start=ref_{u['id']}"
+        text=(
+            "🎁 <b>REFERRAL REWARDS</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "বন্ধুদের আপনার লিংক দিয়ে বট-এ আমন্ত্রণ জানান।\n\n"
+            f"👥 <b>আপনার রেফারেল:</b> {refs} জন\n"
+            f"💎 <b>রেফারেল বোনাস:</b> {ref_pct()}%\n"
+            "🎉 <b>বোনাস পাবেন:</b> বন্ধু প্রথম Deposit Approve হলে\n\n"
+            "🔗 <b>আপনার ব্যক্তিগত লিংক:</b>\n"
+            f"<code>{link}</code>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "লিংকটি বন্ধুদের সাথে শেয়ার করুন এবং বোনাস অর্জন করুন!"
+        )
+        await update.message.reply_text(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📤 বন্ধুদের সাথে শেয়ার করুন",url=f"https://t.me/share/url?url={link}",style="success")],
+            [InlineKeyboardButton("🏠 Main Menu",callback_data="back",style="primary")]
+        ]))
+        return
     if txt=="✈️ SUPPORT": await show_support(update,context); return
     if txt=="/cancel":
         context.user_data["wait"]=None
@@ -1756,7 +1617,7 @@ def main():
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,user_message_guard))
     log.info("Bot polling started.")
     # Python 3.14 no longer creates a default event loop automatically.
-    # python-telegram-bot 21.x run_polling() expects one to exist.
+    # python-telegram-bot run_polling() expects an event loop to exist.
     try:
         asyncio.get_event_loop()
     except RuntimeError:
