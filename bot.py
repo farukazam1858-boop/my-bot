@@ -111,7 +111,7 @@ def init_db():
             action TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS reseller_products(
-            product_id TEXT PRIMARY KEY, name TEXT, full_name TEXT,
+            product_id TEXT PRIMARY KEY, name TEXT, full_name TEXT, category TEXT,
             api_price REAL NOT NULL DEFAULT 0, sell_price REAL,
             stock INTEGER NOT NULL DEFAULT 0, manual INTEGER NOT NULL DEFAULT 0,
             active INTEGER NOT NULL DEFAULT 1, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -123,6 +123,9 @@ def init_db():
             conn.execute("ALTER TABLE deposits ADD COLUMN currency TEXT DEFAULT 'BDT'")
         if "created_at" not in cols:
             conn.execute("ALTER TABLE deposits ADD COLUMN created_at TEXT")
+        reseller_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reseller_products)")}
+        if "category" not in reseller_cols:
+            conn.execute("ALTER TABLE reseller_products ADD COLUMN category TEXT")
         order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
         if "created_at" not in order_cols:
             conn.execute("ALTER TABLE orders ADD COLUMN created_at TEXT")
@@ -276,17 +279,18 @@ async def sync_reseller_products():
                 continue
             name = str(item.get("name") or item.get("full_name") or pid)[:150]
             full_name = str(item.get("full_name") or name)[:250]
+            category = str(item.get("category") or "")[:100]
             price = round(float(item.get("price") or 0), 2)
             stock = max(0, int(item.get("stock") or 0))
             manual = 1 if item.get("manual") else 0
             conn.execute("""
-                INSERT INTO reseller_products(product_id,name,full_name,api_price,sell_price,stock,manual)
-                VALUES(?,?,?,?,NULL,?,?)
+                INSERT INTO reseller_products(product_id,name,full_name,category,api_price,sell_price,stock,manual)
+                VALUES(?,?,?,?,?,NULL,?,?)
                 ON CONFLICT(product_id) DO UPDATE SET
-                    name=excluded.name, full_name=excluded.full_name,
+                    name=excluded.name, full_name=excluded.full_name, category=excluded.category,
                     api_price=excluded.api_price, stock=excluded.stock,
                     manual=excluded.manual, updated_at=CURRENT_TIMESTAMP
-            """, (pid, name, full_name, price, stock, manual))
+            """, (pid, name, full_name, category, price, stock, manual))
         conn.commit()
     return len(products)
 
@@ -442,6 +446,27 @@ async def show_profile(update, context):
     if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=back_kb())
     else: await update.message.reply_text(text)
 
+def api_rows_for_category(category_name):
+    """Match supplier products to the existing customer-facing category buttons."""
+    name = (category_name or "").lower()
+    rows = db_all("SELECT * FROM reseller_products WHERE active=1 AND (stock>0 OR manual=1) ORDER BY full_name")
+    matched = []
+    for row in rows:
+        hay = " ".join(str(row[k] or "") for k in ("category", "name", "full_name")).lower()
+        # Supplier category is not stored separately in every API version, so use
+        # the product's category/name text to map it to the existing shop category.
+        if any(x in name for x in ("mail", "gmail", "outlook", "hotmail", "email")):
+            ok = any(x in hay for x in ("mail", "gmail", "outlook", "hotmail", "email"))
+        elif "vpn" in name:
+            ok = "vpn" in hay
+        elif "proxy" in name:
+            ok = "proxy" in hay
+        else:
+            ok = any(x in hay for x in name.split() if len(x) > 3)
+        if ok:
+            matched.append(row)
+    return matched
+
 async def show_buy(update,context,parent=0):
     uid=update.effective_user.id
     u=get_user(uid)
@@ -450,8 +475,7 @@ async def show_buy(update,context,parent=0):
     kb=[]
     for i in range(0,len(rows),2):
         kb.append([InlineKeyboardButton(f"{icons.get(r['name'],'📦')} {r['name']}",callback_data=f"cat_{r['id']}") for r in rows[i:i+2]])
-    if parent == 0:
-        kb.append([InlineKeyboardButton("🌐 API PRODUCTS", callback_data="api_products")])
+    # No separate API menu: supplier products are shown inside their matching category.
     kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back")])
     title="🛍️ Buy Products" if parent==0 else f"📦 {db_one('SELECT name FROM products WHERE id=?',(parent,))['name']}"
     text=f"{title}\n──────────────────\n🌟 Your balance: ৳{u['balance']:.2f}\n👆 Select a category:"
@@ -923,19 +947,18 @@ async def user_callback(update,context):
         pid = d[len("api_cat_"):]
         r = db_one("SELECT * FROM reseller_products WHERE product_id=? AND active=1", (pid,))
         if not r:
-            await q.edit_message_text("এই API product এখন available নয়।", reply_markup=back_kb("api_products")); return
+            await q.edit_message_text("এই API product এখন available নয়।", reply_markup=back_kb("buy")); return
         if not r["manual"] and int(r["stock"]) <= 0:
-            await q.edit_message_text("❌ Stock শেষ।", reply_markup=back_kb("api_products")); return
+            await q.edit_message_text("❌ Stock শেষ।", reply_markup=back_kb("buy")); return
         retail = reseller_price(r)
         stock_label = "Manual / Admin Processing" if r["manual"] else str(r["stock"])
         await q.edit_message_text(
             f"📦 {r['full_name']}\n\n"
             f"💰 Price: ৳{retail:.2f}\n"
-            f"📦 Stock: {stock_label}\n"
-            f"🆔 Product ID: {pid}",
+            f"📦 Stock: {stock_label}",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton(f"✅ Buy Now — ৳{retail:.2f}", callback_data=f"api_buy_{pid}")],
-                [InlineKeyboardButton("🔙 API Products", callback_data="api_products")]
+                [InlineKeyboardButton("🔙 Back to Category", callback_data="buy")]
             ])
         )
     elif d.startswith("api_buy_"):
@@ -943,7 +966,7 @@ async def user_callback(update,context):
         r = db_one("SELECT * FROM reseller_products WHERE product_id=? AND active=1", (pid,))
         u = get_user(q.from_user.id)
         if not r:
-            await q.edit_message_text("Product unavailable.", reply_markup=back_kb("api_products")); return
+            await q.edit_message_text("Product unavailable.", reply_markup=back_kb("buy")); return
         retail = reseller_price(r)
         if float(u["balance"]) + 1e-9 < retail:
             await q.edit_message_text(
@@ -952,7 +975,7 @@ async def user_callback(update,context):
             )
             return
         if not r["manual"] and int(r["stock"]) <= 0:
-            await q.edit_message_text("❌ Supplier stock শেষ।", reply_markup=back_kb("api_products")); return
+            await q.edit_message_text("❌ Supplier stock শেষ।", reply_markup=back_kb("buy")); return
         client_ref = ("ds" + uuid.uuid4().hex)[:32]
         await q.edit_message_text("⏳ API order processing হচ্ছে...")
         try:
@@ -964,7 +987,7 @@ async def user_callback(update,context):
             if not result.get("ok"):
                 msg = result.get("message") or result.get("error") or "Supplier rejected the order."
                 await q.edit_message_text(f"❌ অর্ডার সফল হয়নি। টাকা কাটা হয়নি।\n{str(msg)[:250]}",
-                                          reply_markup=back_kb("api_products"))
+                                          reply_markup=back_kb("buy"))
                 return
             supplier_status = str(result.get("status") or "").lower()
             if result.get("refunded") or supplier_status in ("cancelled", "canceled", "failed", "refunded"):
@@ -972,7 +995,7 @@ async def user_callback(update,context):
                     f"❌ Supplier অর্ডারটি বাতিল করেছে। তোমার ব্যালেন্স থেকে টাকা কাটা হয়নি।\n"
                     f"Supplier Order ID: {result.get('order_id','-')}\n"
                     f"Message: {str(result.get('message') or 'Cancelled')[:200]}",
-                    reply_markup=back_kb("api_products")
+                    reply_markup=back_kb("buy")
                 )
                 return
             # API accepted the order. Charge only the admin-defined retail price.
@@ -985,7 +1008,7 @@ async def user_callback(update,context):
                     await q.edit_message_text(
                         "⚠️ Supplier অর্ডার গ্রহণ করেছে, কিন্তু আপনার ব্যালেন্সে সমস্যা হয়েছে। "
                         "Order ID সহ Support-এ যোগাযোগ করুন।",
-                        reply_markup=back_kb("api_products")
+                        reply_markup=back_kb("buy")
                     )
                     return
                 conn.execute("UPDATE users SET balance=balance-?,spent=spent+? WHERE id=?",
@@ -1023,7 +1046,7 @@ async def user_callback(update,context):
                 await sync_reseller_products()
             except Exception:
                 log.warning("Post-purchase API stock refresh failed")
-            msg = (f"✅ API Order Submitted\n━━━━━━━━━━━━━━━━━━\n"
+            msg = (f"✅ Order Submitted\n━━━━━━━━━━━━━━━━━━\n"
                    f"📦 Product: {r['full_name']}\n💰 Charged: ৳{retail:.2f}\n"
                    f"🧾 Order ID: {result.get('order_id','-')}\n"
                    f"📌 Status: {status}\n")
@@ -1036,14 +1059,14 @@ async def user_callback(update,context):
             msg += f"\n\n💰 Remaining Balance: ৳{float(current['balance'])-retail:.2f}"
             await q.edit_message_text(msg[:4000], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🛍️ My Orders", callback_data="orders")],
-                [InlineKeyboardButton("🌐 API Products", callback_data="api_products")]
+                [InlineKeyboardButton("🛍️ Categories", callback_data="buy")]
             ]))
         except Exception as exc:
             log.exception("Reseller purchase failed")
             await q.edit_message_text(
                 f"❌ API order error: {str(exc)[:220]}\n"
                 "যদি supplier order তৈরি হয়ে থাকে, Order ID যাচাই না করে আবার কিনবেন না।",
-                reply_markup=back_kb("api_products")
+                reply_markup=back_kb("buy")
             )
     elif d=="deposit": await show_deposit(update,context)
     elif d=="balance":
@@ -1102,10 +1125,18 @@ async def user_callback(update,context):
         pid=int(d[4:]); p=db_one("SELECT * FROM products WHERE id=? AND active=1",(pid,))
         if not p: await q.edit_message_text("এই Product এখন available নয়।"); return
         children=db_all("SELECT * FROM products WHERE parent=? AND active=1",(pid,))
-        if children:
+        api_matches = api_rows_for_category(p["name"])
+        if children or api_matches:
             kb=[[InlineKeyboardButton(f"📦 {s['name']} — ৳{s['price']:.2f}",callback_data=f"cat_{s['id']}")] for s in children]
+            for api_product in api_matches:
+                price = reseller_price(api_product)
+                stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
+                kb.append([InlineKeyboardButton(
+                    f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
+                    callback_data=f"api_cat_{api_product['product_id']}"
+                )])
             kb.append([InlineKeyboardButton("🔙 Back",callback_data="buy")])
-            await q.edit_message_text(f"📦 {p['name']}\n\nএকটি service বেছে নিন:",reply_markup=InlineKeyboardMarkup(kb)); return
+            await q.edit_message_text(f"📦 {p['name']}\n\nপ্রোডাক্ট নির্বাচন করুন:",reply_markup=InlineKeyboardMarkup(kb)); return
         stock=db_one("SELECT COUNT(*) c FROM stock WHERE product_id=? AND sold=0",(pid,))["c"]
         await q.edit_message_text(f"{p['description']}\n\nPrice: ৳{p['price']:.2f}\nStock: {stock}",reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton(f"✅ Buy Now — ৳{p['price']:.2f} (Stock:{stock})",callback_data=f"buy_{pid}")],
