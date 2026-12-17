@@ -345,6 +345,8 @@ def safe_email_from_stock(raw):
 
 def main_kb():
     # Telegram Bot API 9.4+ / python-telegram-bot 22.7+: full solid button backgrounds.
+    # Keep is_persistent=False so Telegram can collapse the reply keyboard and show
+    # its own keyboard-toggle (four-square) icon beside the attachment control.
     return ReplyKeyboardMarkup([
         [KeyboardButton("🛒 BUY PRODUCTS", style="primary")],
         [KeyboardButton("👤 PROFILE", style="success"),
@@ -354,7 +356,7 @@ def main_kb():
         [KeyboardButton("🛍️ ORDERS", style="success"),
          KeyboardButton("🔗 REFERRAL", style="primary")],
         [KeyboardButton("✈️ SUPPORT", style="primary")]
-    ], resize_keyboard=True, is_persistent=True)
+    ], resize_keyboard=True, one_time_keyboard=False, is_persistent=False)
 
 def back_kb(data="back"):
     return InlineKeyboardMarkup([[color_button("🔙 Back",callback_data=data)]])
