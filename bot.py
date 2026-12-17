@@ -21,7 +21,7 @@ from telegram.ext import (
 
 # =========================================================
 # DIGITAL STORE SHOP - single-file bot
-# Requirements: python-telegram-bot==22.7, Flask
+# Requirements: python-telegram-bot==21.6, Flask
 # Environment: BOT_TOKEN, ADMIN_ID, RESELLER_API_KEY, DB_PATH, PORT (optional)
 # =========================================================
 
@@ -316,7 +316,7 @@ async def show_reseller_products(q):
             f"{title} · ৳{price:.2f} · Stock {stock_text}",
             callback_data=f"api_cat_{r['product_id']}", style="primary"
         )])
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data="buy")])
+    kb.append([InlineKeyboardButton("🔙 Back", callback_data="buy", style="danger")])
     await q.edit_message_text("🌐 RESELLER API PRODUCTS\n\nপণ্য নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -329,14 +329,12 @@ def safe_email_from_stock(raw):
     return ""
 
 def main_kb():
-    # Telegram native button styles: primary=blue, success=green, danger=red.
-    # Requires python-telegram-bot 22.7+ and a recent Telegram client.
     return ReplyKeyboardMarkup([
-        [KeyboardButton("🛒 BUY PRODUCTS", style="primary")],
-        [KeyboardButton("📧 ACTIVE GMAIL", style="success"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"), style="primary")],
-        [KeyboardButton("💲 DEPOSIT", style="success"), KeyboardButton("🌟 BALANCE", style="primary")],
-        [KeyboardButton("🛍️ ORDERS", style="primary"), KeyboardButton("🔗 REFERRAL", style="primary")],
-        [KeyboardButton("✈️ SUPPORT", style="primary")]
+        [KeyboardButton("🛒 BUY PRODUCTS")],
+        [KeyboardButton("📧 ACTIVE GMAIL"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"))],
+        [KeyboardButton("💲 DEPOSIT"), KeyboardButton("🌟 BALANCE")],
+        [KeyboardButton("🛍️ ORDERS"), KeyboardButton("🔗 REFERRAL")],
+        [KeyboardButton("✈️ SUPPORT")]
     ], resize_keyboard=True)
 
 def back_kb(data="back"):
@@ -508,8 +506,8 @@ async def show_api_mail_group(q, group):
         price = reseller_price(r)
         stock_text = "Manual" if r["manual"] else str(r["stock"])
         title = (r["full_name"] or r["name"])[:30]
-        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}", style="primary")])
-    kb.append([InlineKeyboardButton("🔙 Back to MAIL", callback_data="buy")])
+        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}")])
+    kb.append([InlineKeyboardButton("🔙 Back to MAIL", callback_data="buy", style="danger")])
     await q.edit_message_text(f"{API_MAIL_GROUPS.get(group, '📧 Mail')}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
 async def show_buy(update,context,parent=0):
@@ -519,17 +517,9 @@ async def show_buy(update,context,parent=0):
     icons={"VPN":"🛡️","Proxy":"🌐","Trusted Mail":"📧","Other Domain Mail":"📧","Recovery Added Mail":"📧","Gmail OTP":"📧","Outlook / Hotmail":"📧","Outlook Domain":"🌐","Facebook ID":"📘","Number":"☎️"}
     kb=[]
     for i in range(0,len(rows),2):
-        row_buttons = []
-        for r in rows[i:i+2]:
-            # Facebook category green; other category buttons blue, matching the reference.
-            style = "success" if "facebook" in str(r["name"]).lower() else "primary"
-            row_buttons.append(InlineKeyboardButton(
-                f"{icons.get(r['name'],'📦')} {r['name']}",
-                callback_data=f"cat_{r['id']}", style=style
-            ))
-        kb.append(row_buttons)
+        kb.append([InlineKeyboardButton(f"{icons.get(r['name'],'📦')} {r['name']}",callback_data=f"cat_{r['id']}") for r in rows[i:i+2]])
     # No separate API menu: supplier products are shown inside their matching category.
-    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back", style="danger")])
+    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back")])
     title="🛍️ Buy Products" if parent==0 else f"📦 {db_one('SELECT name FROM products WHERE id=?',(parent,))['name']}"
     text=f"{title}\n──────────────────\n🌟 Your balance: ৳{u['balance']:.2f}\n👆 Select a category:"
     if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=InlineKeyboardMarkup(kb))
@@ -1207,7 +1197,7 @@ async def user_callback(update,context):
                         stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
                         kb.append([InlineKeyboardButton(
                             f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
-                            callback_data=f"api_cat_{api_product['product_id']}"
+                            callback_data=f"api_cat_{api_product['product_id']}", style="primary"
                         )])
                 else:
                     groups = []
@@ -1219,7 +1209,7 @@ async def user_callback(update,context):
                         group_rows = [r for r in api_matches if api_mail_group(r) == group]
                         kb.append([InlineKeyboardButton(
                             f"{API_MAIL_GROUPS[group]} ({len(group_rows)})",
-                            callback_data=f"api_group_{group}"
+                            callback_data=f"api_group_{group}", style="success"
                         )])
             else:
                 for api_product in api_matches:
@@ -1227,14 +1217,14 @@ async def user_callback(update,context):
                     stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
                     kb.append([InlineKeyboardButton(
                         f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
-                        callback_data=f"api_cat_{api_product['product_id']}"
+                        callback_data=f"api_cat_{api_product['product_id']}", style="primary"
                     )])
-            kb.append([InlineKeyboardButton("🔙 Back",callback_data="buy")])
+            kb.append([InlineKeyboardButton("🔙 Back",callback_data="buy",style="danger")])
             await q.edit_message_text(f"📦 {p['name']}\n\nপ্রোডাক্ট নির্বাচন করুন:",reply_markup=InlineKeyboardMarkup(kb)); return
         stock=db_one("SELECT COUNT(*) c FROM stock WHERE product_id=? AND sold=0",(pid,))["c"]
         await q.edit_message_text(f"{p['description']}\n\nPrice: ৳{p['price']:.2f}\nStock: {stock}",reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"✅ Buy Now — ৳{p['price']:.2f} (Stock:{stock})",callback_data=f"buy_{pid}")],
-            [InlineKeyboardButton("🔙 Back",callback_data="buy")]
+            [InlineKeyboardButton(f"✅ Buy Now — ৳{p['price']:.2f} (Stock:{stock})",callback_data=f"buy_{pid}", style="success")],
+            [InlineKeyboardButton("🔙 Back",callback_data="buy",style="danger")]
         ]))
     elif d.startswith("buy_"):
         pid=int(d[4:])
