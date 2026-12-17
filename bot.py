@@ -7,6 +7,7 @@ import json
 import urllib.request
 import urllib.error
 import uuid
+import html
 from contextlib import contextmanager
 from flask import Flask, jsonify
 from telegram import (
@@ -41,6 +42,18 @@ logging.basicConfig(
     level=logging.INFO
 )
 log = logging.getLogger("digital-store")
+
+def color_button(*args, **kwargs):
+    """Give every inline button a solid Telegram background style."""
+    label = str(kwargs.get("text", args[0] if args else "")).lower()
+    if "style" not in kwargs or not kwargs.get("style"):
+        if any(word in label for word in ("delete", "reject", "remove", "ban", "main menu", "cancel")):
+            kwargs["style"] = "danger"
+        elif any(word in label for word in ("buy now", "approve", "deposit", "share", "joined", "open link", "add stock")):
+            kwargs["style"] = "success"
+        else:
+            kwargs["style"] = "primary"
+    return InlineKeyboardButton(*args, **kwargs)
 
 # ---------------------- HTTP health server ----------------------
 web = Flask(__name__)
@@ -263,9 +276,10 @@ def api_request(method, path, payload=None):
 
 
 def reseller_price(row):
-    """Admin-set retail price; if unset, use the supplier's current BDT price."""
+    """Use admin retail price, otherwise supplier BDT price plus 10%."""
     value = row["sell_price"]
-    return float(row["api_price"] if value is None else value)
+    supplier_price = float(row["api_price"] or 0)
+    return round(float(value) if value is not None else supplier_price * 1.10, 2)
 
 
 async def sync_reseller_products():
@@ -313,11 +327,11 @@ async def show_reseller_products(q):
         price = reseller_price(r)
         stock_text = "Manual" if r["manual"] else str(r["stock"])
         title = (r["full_name"] or r["name"])[:32]
-        kb.append([InlineKeyboardButton(
+        kb.append([color_button(
             f"{title} · ৳{price:.2f} · Stock {stock_text}",
             callback_data=f"api_cat_{r['product_id']}"
         )])
-    kb.append([InlineKeyboardButton("🔙 Back", callback_data="buy")])
+    kb.append([color_button("🔙 Back", callback_data="buy")])
     await q.edit_message_text("🌐 RESELLER API PRODUCTS\n\nপণ্য নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -330,11 +344,10 @@ def safe_email_from_stock(raw):
     return ""
 
 def main_kb():
-    # Full-button background colors: blue=primary, green=success, red=danger.
-    # Requires python-telegram-bot 22.7+ and a recent Telegram client.
+    # Telegram Bot API 9.4+ / python-telegram-bot 22.7+: full solid button backgrounds.
     return ReplyKeyboardMarkup([
         [KeyboardButton("🛒 BUY PRODUCTS", style="primary")],
-        [KeyboardButton("📧 ACTIVE GMAIL", style="success"),
+        [KeyboardButton("👤 PROFILE", style="success"),
          KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"), style="primary")],
         [KeyboardButton("💲 DEPOSIT", style="success"),
          KeyboardButton("🌟 BALANCE", style="primary")],
@@ -344,7 +357,7 @@ def main_kb():
     ], resize_keyboard=True, is_persistent=True)
 
 def back_kb(data="back"):
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back",callback_data=data)]])
+    return InlineKeyboardMarkup([[color_button("🔙 Back",callback_data=data)]])
 
 def channel_name():
     return setting("channel_username", "").strip()
@@ -381,8 +394,8 @@ async def need_join(update, context):
     if await joined(context.bot, uid):
         return False
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 Join Channel",url=channel_link())],
-        [InlineKeyboardButton("✅ Joined - Check Again",callback_data="check_join")]
+        [color_button("📢 Join Channel",url=channel_link())],
+        [color_button("✅ Joined - Check Again",callback_data="check_join")]
     ])
     msg = "⚠️ বট ব্যবহার করতে আগে Update Channel-এ Join করুন।"
     if update.callback_query:
@@ -428,16 +441,16 @@ async def balance_cmd(update, context):
     await update.message.reply_text(
         f"🌟 Your Balance\n──────────────────\n💰 Available: ৳{u['balance']:.2f}\n"
         f"💸 Spent: ৳{u['spent']:.2f}",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💲 DEPOSIT",callback_data="deposit")]])
+        reply_markup=InlineKeyboardMarkup([[color_button("💲 DEPOSIT",callback_data="deposit")]])
     )
 
 async def show_support(update, context):
     username=support().lstrip("@")
     rows=[]
     if username:
-        rows.append([InlineKeyboardButton("✈️ CONTACT SUPPORT",url=f"https://t.me/{username}")])
-    rows += [[InlineKeyboardButton("✍️ Write Message Here",callback_data="write_support")],
-             [InlineKeyboardButton("❌ Back",callback_data="back")]]
+        rows.append([color_button("✈️ CONTACT SUPPORT",url=f"https://t.me/{username}")])
+    rows += [[color_button("✍️ Write Message Here",callback_data="write_support")],
+             [color_button("❌ Back",callback_data="back")]]
     text=f"✈️ SUPPORT\n──────────────────\nযেকোনো সমস্যায় message করুন।\n\n👨‍💼 Support: {support()}"
     if update.callback_query:
         await update.callback_query.edit_message_text(text,reply_markup=InlineKeyboardMarkup(rows))
@@ -445,12 +458,30 @@ async def show_support(update, context):
         await update.message.reply_text(text,reply_markup=InlineKeyboardMarkup(rows))
 
 async def show_profile(update, context):
-    uid=update.effective_user.id
-    u=get_user(uid)
-    refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(uid,))["c"]
-    text=f"👤 Your Account Profile\n──────────────────\n🆔 User ID: {uid}\n👤 Username: @{u['username'] or 'No Username'}\n💰 Balance: ৳{u['balance']:.2f}\n🎁 Total Referral: {refs}"
-    if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=back_kb())
-    else: await update.message.reply_text(text)
+    uid = update.effective_user.id
+    u = get_user(uid)
+    refs = db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?", (uid,))["c"]
+    balance_bdt = float(u["balance"] or 0)
+    balance_usd = balance_bdt / max(rate(), 0.01)
+    name = html.escape((u["name"] or update.effective_user.full_name or "User").strip())
+    username = html.escape(f"@{u['username']}") if u["username"] else "Not set"
+    text = (
+        "👤 <b>MY PROFILE</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👑 <b>Name:</b> {name}\n"
+        f"⚙️ <b>User ID:</b> <code>{uid}</code>\n"
+        f"🌐 <b>Username:</b> {username}\n\n"
+        "💵 <b>Balance</b>\n"
+        f"   🇧🇩 BDT: <b>৳{balance_bdt:,.2f}</b>\n"
+        f"   🇺🇸 USD: <b>${balance_usd:,.2f}</b>\n\n"
+        f"🗂️ <b>Total Referral:</b> {refs}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"💱 USD হিসাব: 1 USD = ৳{rate():.2f}"
+    )
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, parse_mode="HTML", reply_markup=back_kb("back"))
+    else:
+        await update.message.reply_text(text, parse_mode="HTML", reply_markup=main_kb())
 
 def api_product_text(row):
     return " ".join(str(row[k] or "") for k in ("category", "name", "full_name")).lower()
@@ -512,8 +543,8 @@ async def show_api_mail_group(q, group):
         price = reseller_price(r)
         stock_text = "Manual" if r["manual"] else str(r["stock"])
         title = (r["full_name"] or r["name"])[:30]
-        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}", style="primary")])
-    kb.append([InlineKeyboardButton("🔙 Back to MAIL", callback_data="buy")])
+        kb.append([color_button(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}", style="primary")])
+    kb.append([color_button("🔙 Back to MAIL", callback_data="buy")])
     await q.edit_message_text(f"{API_MAIL_GROUPS.get(group, '📧 Mail')}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
 async def show_buy(update,context,parent=0):
@@ -523,13 +554,13 @@ async def show_buy(update,context,parent=0):
     icons={"VPN":"🛡️","Proxy":"🌐","Trusted Mail":"📧","Other Domain Mail":"📧","Recovery Added Mail":"📧","Gmail OTP":"📧","Outlook / Hotmail":"📧","Outlook Domain":"🌐","Facebook ID":"📘","Number":"☎️"}
     kb=[]
     for i in range(0,len(rows),2):
-        kb.append([InlineKeyboardButton(
+        kb.append([color_button(
             f"{icons.get(r['name'],'📦')} {r['name']}",
             callback_data=f"cat_{r['id']}",
             style=("success" if "facebook" in r['name'].lower() else "primary")
         ) for r in rows[i:i+2]])
     # No separate API menu: supplier products are shown inside their matching category.
-    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back",style="danger")])
+    kb.append([color_button("❌ Main Menu",callback_data="back",style="danger")])
     title="🛍️ Buy Products" if parent==0 else f"📦 {db_one('SELECT name FROM products WHERE id=?',(parent,))['name']}"
     text=f"{title}\n──────────────────\n🌟 Your balance: ৳{u['balance']:.2f}\n👆 Select a category:"
     if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=InlineKeyboardMarkup(kb))
@@ -538,9 +569,9 @@ async def show_buy(update,context,parent=0):
 async def show_deposit(update,context):
     min_dep=setting("min_deposit","20")
     kb=InlineKeyboardMarkup([
-        [InlineKeyboardButton("🌸 bKash",callback_data="dep_bkash"),InlineKeyboardButton("🟠 Nagad",callback_data="dep_nagad")],
-        [InlineKeyboardButton("🟣 Rocket",callback_data="dep_rocket"),InlineKeyboardButton("🟡 Binance",callback_data="dep_binance")],
-        [InlineKeyboardButton("🔙 Back",callback_data="back")]
+        [color_button("🌸 bKash",callback_data="dep_bkash"),color_button("🟠 Nagad",callback_data="dep_nagad")],
+        [color_button("🟣 Rocket",callback_data="dep_rocket"),color_button("🟡 Binance",callback_data="dep_binance")],
+        [color_button("🔙 Back",callback_data="back")]
     ])
     text=f"💰 DEPOSIT — Add Balance\n──────────────────\n📱 Mobile Banking → BDT (৳)\n💳 Binance → USD (ব্যালেন্সে BDT যোগ হবে)\n\n⏰ Minimum: {min_dep} ৳ / {setting('min_binance','1')} $\n💱 Binance Rate: {rate():.2f} ৳ = 1 $\n\nPayment method select করুন:"
     if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=kb)
@@ -549,15 +580,15 @@ async def show_deposit(update,context):
 # ---------------------- Admin UI ----------------------
 def admin_menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📦 Products",callback_data="adm_products"),InlineKeyboardButton("📥 Add Stock",callback_data="adm_addstock")],
-        [InlineKeyboardButton("👥 Users",callback_data="adm_users"),InlineKeyboardButton("💰 Deposits",callback_data="adm_deps")],
-        [InlineKeyboardButton("💸 Add Balance",callback_data="adm_addbal"),InlineKeyboardButton("📢 Broadcast",callback_data="adm_broadcast")],
-        [InlineKeyboardButton("💳 Payment Settings",callback_data="adm_payments"),InlineKeyboardButton("📢 Channel Settings",callback_data="adm_channel")],
-        [InlineKeyboardButton("⚙️ General Settings",callback_data="adm_settings"),InlineKeyboardButton("🛡️ Admins",callback_data="adm_admins")],
-        [InlineKeyboardButton("🧾 Orders",callback_data="adm_orders"),InlineKeyboardButton("📊 Stats",callback_data="adm_stats")],
-        [InlineKeyboardButton("🔧 Maintenance",callback_data="adm_maintenance"),InlineKeyboardButton("📜 Admin Logs",callback_data="adm_logs")],
-        [InlineKeyboardButton("🔗 Menu & Button Links",callback_data="adm_menu_links")],
-        [InlineKeyboardButton("🌐 Reseller API Products",callback_data="adm_api")]
+        [color_button("📦 Products",callback_data="adm_products"),color_button("📥 Add Stock",callback_data="adm_addstock")],
+        [color_button("👥 Users",callback_data="adm_users"),color_button("💰 Deposits",callback_data="adm_deps")],
+        [color_button("💸 Add Balance",callback_data="adm_addbal"),color_button("📢 Broadcast",callback_data="adm_broadcast")],
+        [color_button("💳 Payment Settings",callback_data="adm_payments"),color_button("📢 Channel Settings",callback_data="adm_channel")],
+        [color_button("⚙️ General Settings",callback_data="adm_settings"),color_button("🛡️ Admins",callback_data="adm_admins")],
+        [color_button("🧾 Orders",callback_data="adm_orders"),color_button("📊 Stats",callback_data="adm_stats")],
+        [color_button("🔧 Maintenance",callback_data="adm_maintenance"),color_button("📜 Admin Logs",callback_data="adm_logs")],
+        [color_button("🔗 Menu & Button Links",callback_data="adm_menu_links")],
+        [color_button("🌐 Reseller API Products",callback_data="adm_api")]
     ])
 
 async def admin_cmd(update,context):
@@ -584,10 +615,10 @@ async def admin_callback(q,context):
             f"API Key: {'Configured' if RESELLER_API_KEY else 'Not configured'}\n\n"
             "Sync করলে supplier price ও stock আপডেট হবে; তোমার নির্ধারিত selling price অপরিবর্তিত থাকবে।",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔄 Sync API Products", callback_data="adm_api_sync")],
-                [InlineKeyboardButton("📦 Manage API Prices", callback_data="adm_api_list")],
-                [InlineKeyboardButton("💳 Supplier Balance", callback_data="adm_api_balance")],
-                [InlineKeyboardButton("🔙 Admin", callback_data="adm_back")]
+                [color_button("🔄 Sync API Products", callback_data="adm_api_sync")],
+                [color_button("📦 Manage API Prices", callback_data="adm_api_list")],
+                [color_button("💳 Supplier Balance", callback_data="adm_api_balance")],
+                [color_button("🔙 Admin", callback_data="adm_back")]
             ])
         )
     elif d == "adm_api_sync":
@@ -610,11 +641,11 @@ async def admin_callback(q,context):
         kb = []
         for r in rows:
             price = reseller_price(r)
-            kb.append([InlineKeyboardButton(
+            kb.append([color_button(
                 f"{(r['full_name'] or r['name'])[:24]} | API ৳{r['api_price']:.2f} → ৳{price:.2f}",
                 callback_data=f"adm_api_prod_{r['product_id']}"
             )])
-        kb.append([InlineKeyboardButton("🔙 API Control", callback_data="adm_api")])
+        kb.append([color_button("🔙 API Control", callback_data="adm_api")])
         await q.edit_message_text(
             "📦 API Product Pricing\nপ্রোডাক্ট বেছে বিক্রির দাম নির্ধারণ করুন:",
             reply_markup=InlineKeyboardMarkup(kb)
@@ -627,15 +658,15 @@ async def admin_callback(q,context):
         retail = reseller_price(r)
         await q.edit_message_text(
             f"📦 {r['full_name']}\nProduct ID: {pid}\n"
-            f"API আসল দাম: ৳{r['api_price']:.2f}\n"
+            f"Supplier API দাম: ৳{r['api_price']:.2f}\n"
             f"তোমার বিক্রির দাম: ৳{retail:.2f}\n"
             f"Stock: {'Manual' if r['manual'] else r['stock']}\n"
             f"Status: {'ON' if r['active'] else 'OFF'}",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("✏️ Set Selling Price", callback_data=f"adm_api_price_{pid}")],
-                [InlineKeyboardButton("♻️ Reset to API Price", callback_data=f"adm_api_reset_{pid}")],
-                [InlineKeyboardButton("🙈 Hide" if r["active"] else "👁 Show", callback_data=f"adm_api_toggle_{pid}")],
-                [InlineKeyboardButton("🔙 Product List", callback_data="adm_api_list")]
+                [color_button("✏️ Set Selling Price", callback_data=f"adm_api_price_{pid}")],
+                [color_button("♻️ Reset to API +10%", callback_data=f"adm_api_reset_{pid}")],
+                [color_button("🙈 Hide" if r["active"] else "👁 Show", callback_data=f"adm_api_toggle_{pid}")],
+                [color_button("🔙 Product List", callback_data="adm_api_list")]
             ])
         )
     elif d.startswith("adm_api_price_"):
@@ -645,7 +676,7 @@ async def admin_callback(q,context):
     elif d.startswith("adm_api_reset_"):
         pid = d[len("adm_api_reset_"):]
         db_exec("UPDATE reseller_products SET sell_price=NULL WHERE product_id=?", (pid,))
-        await q.edit_message_text("✅ Selling price আবার API-এর আসল দামে সেট হয়েছে।", reply_markup=back_kb("adm_api_list"))
+        await q.edit_message_text("✅ Selling price আবার API দামের উপর ১০% যোগ করে সেট হয়েছে।", reply_markup=back_kb("adm_api_list"))
     elif d.startswith("adm_api_toggle_"):
         pid = d[len("adm_api_toggle_"):]
         db_exec("UPDATE reseller_products SET active=1-active WHERE product_id=?", (pid,))
@@ -672,8 +703,8 @@ async def admin_callback(q,context):
         kb=[]
         for r in rows:
             stock=db_one("SELECT COUNT(*) c FROM stock WHERE product_id=? AND sold=0",(r["id"],))["c"]
-            kb.append([InlineKeyboardButton(f"{'🟢' if r['active'] else '⚫'} {r['name']} | ৳{r['price']:.2f} | Stock {stock}",callback_data=f"adm_prod_{r['id']}")])
-        kb += [[InlineKeyboardButton("➕ Add Product",callback_data="adm_addprod")],[InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]]
+            kb.append([color_button(f"{'🟢' if r['active'] else '⚫'} {r['name']} | ৳{r['price']:.2f} | Stock {stock}",callback_data=f"adm_prod_{r['id']}")])
+        kb += [[color_button("➕ Add Product",callback_data="adm_addprod")],[color_button("🔙 Admin",callback_data="adm_back")]]
         await q.edit_message_text("📦 Products — একটি প্রোডাক্ট বেছে নিন:",reply_markup=InlineKeyboardMarkup(kb))
 
     elif d.startswith("adm_prod_"):
@@ -682,13 +713,13 @@ async def admin_callback(q,context):
         subs=db_all("SELECT * FROM products WHERE parent=?",(pid,))
         stock=db_one("SELECT COUNT(*) c FROM stock WHERE product_id=? AND sold=0",(pid,))["c"]
         kb=[
-            [InlineKeyboardButton("✏️ Change Price",callback_data=f"adm_price_{pid}"),InlineKeyboardButton("📝 Edit Name/Desc",callback_data=f"adm_editprod_{pid}")],
-            [InlineKeyboardButton("📥 Add Stock",callback_data=f"adm_stock_{pid}"),InlineKeyboardButton("🗑 Delete Stock",callback_data=f"adm_delstock_{pid}")],
-            [InlineKeyboardButton("🙈 Hide" if r["active"] else "👁 Show",callback_data=f"adm_toggle_{pid}"),InlineKeyboardButton("🗑 Delete Product",callback_data=f"adm_delprod_{pid}")],
-            [InlineKeyboardButton("➕ Add Sub-product",callback_data=f"adm_addsub_{pid}")]
+            [color_button("✏️ Change Price",callback_data=f"adm_price_{pid}"),color_button("📝 Edit Name/Desc",callback_data=f"adm_editprod_{pid}")],
+            [color_button("📥 Add Stock",callback_data=f"adm_stock_{pid}"),color_button("🗑 Delete Stock",callback_data=f"adm_delstock_{pid}")],
+            [color_button("🙈 Hide" if r["active"] else "👁 Show",callback_data=f"adm_toggle_{pid}"),color_button("🗑 Delete Product",callback_data=f"adm_delprod_{pid}")],
+            [color_button("➕ Add Sub-product",callback_data=f"adm_addsub_{pid}")]
         ]
-        for s in subs: kb.append([InlineKeyboardButton(f"↳ {s['name']} (৳{s['price']:.2f})",callback_data=f"adm_prod_{s['id']}")])
-        kb.append([InlineKeyboardButton("🔙 Products",callback_data="adm_products")])
+        for s in subs: kb.append([color_button(f"↳ {s['name']} (৳{s['price']:.2f})",callback_data=f"adm_prod_{s['id']}")])
+        kb.append([color_button("🔙 Products",callback_data="adm_products")])
         await q.edit_message_text(f"📦 {r['name']}\nPrice: ৳{r['price']:.2f}\nDescription: {r['description']}\nStock: {stock}\nVisible: {'Yes' if r['active'] else 'No'}",reply_markup=InlineKeyboardMarkup(kb))
 
     elif d=="adm_addprod":
@@ -721,8 +752,8 @@ async def admin_callback(q,context):
 
     elif d=="adm_addstock":
         rows=db_all("SELECT id,name FROM products ORDER BY name")
-        kb=[[InlineKeyboardButton(r["name"],callback_data=f"adm_stock_{r['id']}")] for r in rows]
-        kb.append([InlineKeyboardButton("🔙 Admin",callback_data="adm_back")])
+        kb=[[color_button(r["name"],callback_data=f"adm_stock_{r['id']}")] for r in rows]
+        kb.append([color_button("🔙 Admin",callback_data="adm_back")])
         await q.edit_message_text("কোন Product-এ Stock যোগ করবেন?",reply_markup=InlineKeyboardMarkup(kb))
 
     elif d.startswith("adm_stock_"):
@@ -736,17 +767,17 @@ async def admin_callback(q,context):
 
     elif d=="adm_users":
         rows=db_all("SELECT * FROM users ORDER BY id DESC LIMIT 20")
-        kb=[[InlineKeyboardButton(f"{r['name'] or r['id']} | ৳{r['balance']:.2f} | {'🚫' if r['banned'] else '✅'}",callback_data=f"adm_user_{r['id']}")] for r in rows]
-        kb.append([InlineKeyboardButton("🔙 Admin",callback_data="adm_back")])
+        kb=[[color_button(f"{r['name'] or r['id']} | ৳{r['balance']:.2f} | {'🚫' if r['banned'] else '✅'}",callback_data=f"adm_user_{r['id']}")] for r in rows]
+        kb.append([color_button("🔙 Admin",callback_data="adm_back")])
         await q.edit_message_text("👥 সর্বশেষ ২০ জন User:",reply_markup=InlineKeyboardMarkup(kb))
 
     elif d.startswith("adm_user_"):
         target=int(d.rsplit("_",1)[1]); r=db_one("SELECT * FROM users WHERE id=?",(target,))
         if not r: await q.edit_message_text("User not found."); return
         kb=[
-            [InlineKeyboardButton("➕ Add Balance",callback_data=f"adm_baladd_{target}"),InlineKeyboardButton("➖ Deduct",callback_data=f"adm_baldel_{target}")],
-            [InlineKeyboardButton("🚫 Ban" if not r["banned"] else "✅ Unban",callback_data=f"adm_ban_{target}")],
-            [InlineKeyboardButton("🔙 Users",callback_data="adm_users")]
+            [color_button("➕ Add Balance",callback_data=f"adm_baladd_{target}"),color_button("➖ Deduct",callback_data=f"adm_baldel_{target}")],
+            [color_button("🚫 Ban" if not r["banned"] else "✅ Unban",callback_data=f"adm_ban_{target}")],
+            [color_button("🔙 Users",callback_data="adm_users")]
         ]
         await q.edit_message_text(f"👤 {r['name']}\nID: {target}\nUsername: @{r['username'] or '-'}\nBalance: ৳{r['balance']:.2f}\nSpent: ৳{r['spent']:.2f}\nBanned: {r['banned']}",reply_markup=InlineKeyboardMarkup(kb))
 
@@ -763,14 +794,14 @@ async def admin_callback(q,context):
 
     elif d=="adm_deps":
         rows=db_all("SELECT * FROM deposits WHERE status='pending' ORDER BY id DESC LIMIT 30")
-        kb=[[InlineKeyboardButton(f"#{r['id']} {r['method']} {r['amount']} {r['currency']} | {r['user_id']}",callback_data=f"adm_dep_{r['id']}")] for r in rows]
-        kb.append([InlineKeyboardButton("🔙 Admin",callback_data="adm_back")])
+        kb=[[color_button(f"#{r['id']} {r['method']} {r['amount']} {r['currency']} | {r['user_id']}",callback_data=f"adm_dep_{r['id']}")] for r in rows]
+        kb.append([color_button("🔙 Admin",callback_data="adm_back")])
         await q.edit_message_text("💰 Pending Deposits:" if rows else "✅ কোনো Pending Deposit নেই।",reply_markup=InlineKeyboardMarkup(kb))
 
     elif d.startswith("adm_dep_"):
         did=int(d.rsplit("_",1)[1]); r=db_one("SELECT * FROM deposits WHERE id=?",(did,))
         if not r: await q.edit_message_text("Deposit not found."); return
-        kb=[[InlineKeyboardButton("✅ Approve",callback_data=f"adm_approve_{did}"),InlineKeyboardButton("❌ Reject",callback_data=f"adm_reject_{did}")],[InlineKeyboardButton("🔙 Deposits",callback_data="adm_deps")]]
+        kb=[[color_button("✅ Approve",callback_data=f"adm_approve_{did}"),color_button("❌ Reject",callback_data=f"adm_reject_{did}")],[color_button("🔙 Deposits",callback_data="adm_deps")]]
         await q.edit_message_text(f"Deposit #{did}\nUser: {r['user_id']}\nMethod: {r['method']}\nAmount: {r['amount']} {r['currency']}\nTrxID: {r['trxid']}\nScreenshot: {'Yes' if r['photo'] else 'No'}",reply_markup=InlineKeyboardMarkup(kb))
         if r["photo"]:
             try: await context.bot.send_photo(uid,r["photo"],caption=f"Deposit #{did} screenshot")
@@ -826,10 +857,10 @@ async def admin_callback(q,context):
         await q.edit_message_text(
             f"💳 Payment Settings\n\nbKash: {payment('bkash') or '-'}\nNagad: {payment('nagad') or '-'}\nRocket: {payment('rocket') or '-'}\nBinance: {payment('binance') or '-'}\nMin Deposit: {setting('min_deposit','20')} ৳ / Binance minimum {setting('min_binance','1')} $\nBinance conversion: {rate()} ৳ = 1 $",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("bKash",callback_data="adm_pay_bkash"),InlineKeyboardButton("Nagad",callback_data="adm_pay_nagad")],
-                [InlineKeyboardButton("Rocket",callback_data="adm_pay_rocket"),InlineKeyboardButton("Binance",callback_data="adm_pay_binance")],
-                [InlineKeyboardButton("Min BDT",callback_data="adm_min_bdt"),InlineKeyboardButton("Min Binance USD",callback_data="adm_min_usd")],
-                [InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]
+                [color_button("bKash",callback_data="adm_pay_bkash"),color_button("Nagad",callback_data="adm_pay_nagad")],
+                [color_button("Rocket",callback_data="adm_pay_rocket"),color_button("Binance",callback_data="adm_pay_binance")],
+                [color_button("Min BDT",callback_data="adm_min_bdt"),color_button("Min Binance USD",callback_data="adm_min_usd")],
+                [color_button("🔙 Admin",callback_data="adm_back")]
             ])
         )
 
@@ -846,10 +877,10 @@ async def admin_callback(q,context):
         await q.edit_message_text(
             f"📢 Channel Settings\n\nUsername: {channel_name() or 'Disabled'}\nLink: {channel_link() or '-'}\nForce Join: {'ON' if force_join() else 'OFF'}",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("✏️ Username",callback_data="adm_ch_username"),InlineKeyboardButton("🔗 Link",callback_data="adm_ch_link")],
-                [InlineKeyboardButton("🔛 Toggle Force Join",callback_data="adm_ch_toggle")],
-                [InlineKeyboardButton("🗑 Delete Channel",callback_data="adm_ch_delete")],
-                [InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]
+                [color_button("✏️ Username",callback_data="adm_ch_username"),color_button("🔗 Link",callback_data="adm_ch_link")],
+                [color_button("🔛 Toggle Force Join",callback_data="adm_ch_toggle")],
+                [color_button("🗑 Delete Channel",callback_data="adm_ch_delete")],
+                [color_button("🔙 Admin",callback_data="adm_back")]
             ])
         )
 
@@ -876,10 +907,10 @@ async def admin_callback(q,context):
         await q.edit_message_text(
             f"🔗 Menu & Button Links\n\nTOKEN CODE label: {setting('token_code_label','🔗 TOKEN CODE')}\nTOKEN CODE URL: {setting('token_code_url','Not set')}",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("✏️ Change Button Name",callback_data="adm_token_label")],
-                [InlineKeyboardButton("🌐 Set / Change URL",callback_data="adm_token_url")],
-                [InlineKeyboardButton("🗑 Clear URL",callback_data="adm_token_clear")],
-                [InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]
+                [color_button("✏️ Change Button Name",callback_data="adm_token_label")],
+                [color_button("🌐 Set / Change URL",callback_data="adm_token_url")],
+                [color_button("🗑 Clear URL",callback_data="adm_token_clear")],
+                [color_button("🔙 Admin",callback_data="adm_back")]
             ])
         )
     elif d=="adm_token_label":
@@ -897,9 +928,9 @@ async def admin_callback(q,context):
         await q.edit_message_text(
             f"⚙️ General Settings\nCurrency: BDT (৳)\nUSD conversion rate (Binance only): {rate()} ৳ = 1 $\nSupport: {support()}\nReferral: {ref_pct()}%\nWelcome: {setting('welcome','Default')}",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("💱 Rate",callback_data="adm_set_rate"),InlineKeyboardButton("📞 Support",callback_data="adm_set_support")],
-                [InlineKeyboardButton("🎁 Referral %",callback_data="adm_set_ref"),InlineKeyboardButton("👋 Welcome",callback_data="adm_set_welcome")],
-                [InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]
+                [color_button("💱 Rate",callback_data="adm_set_rate"),color_button("📞 Support",callback_data="adm_set_support")],
+                [color_button("🎁 Referral %",callback_data="adm_set_ref"),color_button("👋 Welcome",callback_data="adm_set_welcome")],
+                [color_button("🔙 Admin",callback_data="adm_back")]
             ])
         )
 
@@ -912,8 +943,8 @@ async def admin_callback(q,context):
 
     elif d=="adm_admins":
         rows=db_all("SELECT user_id FROM admins ORDER BY user_id")
-        kb=[[InlineKeyboardButton(f"👤 {r['user_id']}  ❌ Remove",callback_data=f"adm_adminremove_{r['user_id']}")] for r in rows if r["user_id"]!=OWNER_ID]
-        kb += [[InlineKeyboardButton("➕ Add Admin",callback_data="adm_adminadd")],[InlineKeyboardButton("🔙 Admin",callback_data="adm_back")]]
+        kb=[[color_button(f"👤 {r['user_id']}  ❌ Remove",callback_data=f"adm_adminremove_{r['user_id']}")] for r in rows if r["user_id"]!=OWNER_ID]
+        kb += [[color_button("➕ Add Admin",callback_data="adm_adminadd")],[color_button("🔙 Admin",callback_data="adm_back")]]
         await q.edit_message_text("🛡️ Admin List\nOwner ID cannot be removed here.",reply_markup=InlineKeyboardMarkup(kb))
 
     elif d=="adm_adminadd":
@@ -968,8 +999,8 @@ async def user_callback(update,context):
             await safe_start(update,context)
         else:
             await q.edit_message_text("❌ এখনো Join করেননি।",reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("📢 Join Channel",url=channel_link())],
-                [InlineKeyboardButton("✅ Check Again",callback_data="check_join")]
+                [color_button("📢 Join Channel",url=channel_link())],
+                [color_button("✅ Check Again",callback_data="check_join")]
             ]))
         return
     if d.startswith("adm_"):
@@ -1015,8 +1046,8 @@ async def user_callback(update,context):
             f"💰 Price: ৳{retail:.2f}\n"
             f"📦 Stock: {stock_label}",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"✅ Buy Now — ৳{retail:.2f}", callback_data=f"api_buy_{pid}")],
-                [InlineKeyboardButton("🔙 Back to Category", callback_data="buy")]
+                [color_button(f"✅ Buy Now — ৳{retail:.2f}", callback_data=f"api_buy_{pid}")],
+                [color_button("🔙 Back to Category", callback_data="buy")]
             ])
         )
     elif d.startswith("api_buy_"):
@@ -1029,7 +1060,7 @@ async def user_callback(update,context):
         if float(u["balance"]) + 1e-9 < retail:
             await q.edit_message_text(
                 f"❌ পর্যাপ্ত ব্যালেন্স নেই।\nআপনার ব্যালেন্স: ৳{u['balance']:.2f}\nপ্রয়োজন: ৳{retail:.2f}",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💰 Deposit", callback_data="deposit")]])
+                reply_markup=InlineKeyboardMarkup([[color_button("💰 Deposit", callback_data="deposit")]])
             )
             return
         if not r["manual"] and int(r["stock"]) <= 0:
@@ -1116,8 +1147,8 @@ async def user_callback(update,context):
                 msg += "\nডেলিভারির তথ্য API-তে পাওয়া যায়নি। Order History থেকে status দেখুন।"
             msg += f"\n\n💰 Remaining Balance: ৳{float(current['balance'])-retail:.2f}"
             await q.edit_message_text(msg[:4000], reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🛍️ My Orders", callback_data="orders")],
-                [InlineKeyboardButton("🛍️ Categories", callback_data="buy")]
+                [color_button("🛍️ My Orders", callback_data="orders")],
+                [color_button("🛍️ Categories", callback_data="buy")]
             ]))
         except Exception as exc:
             log.exception("Reseller purchase failed")
@@ -1129,7 +1160,7 @@ async def user_callback(update,context):
     elif d=="deposit": await show_deposit(update,context)
     elif d=="balance":
         u=get_user(q.from_user.id)
-        await q.edit_message_text(f"🌟 Your Balance\nAvailable: ৳{u['balance']:.2f}\nSpent: ৳{u['spent']:.2f}",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💲 Deposit",callback_data="deposit")]]))
+        await q.edit_message_text(f"🌟 Your Balance\nAvailable: ৳{u['balance']:.2f}\nSpent: ৳{u['spent']:.2f}",reply_markup=InlineKeyboardMarkup([[color_button("💲 Deposit",callback_data="deposit")]]))
     elif d=="support": await show_support(update,context)
     elif d=="profile": await show_profile(update,context)
     elif d=="mailcode":
@@ -1141,20 +1172,20 @@ async def user_callback(update,context):
         refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(q.from_user.id,))["c"]
         link=f"https://t.me/{context.bot.username}?start=ref_{u['id']}"
         text=(
-            "🎁 <b>REFERRAL REWARDS</b>\n"
+            "🎁 <b>INVITE FRIENDS & EARN</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "বন্ধুদের আপনার লিংক দিয়ে বট-এ আমন্ত্রণ জানান।\n\n"
-            f"👥 <b>আপনার রেফারেল:</b> {refs} জন\n"
-            f"💎 <b>রেফারেল বোনাস:</b> {ref_pct()}%\n"
-            "🎉 <b>বোনাস পাবেন:</b> বন্ধু প্রথম Deposit Approve হলে\n\n"
-            "🔗 <b>আপনার ব্যক্তিগত লিংক:</b>\n"
+            "আপনার বন্ধুদের আমন্ত্রণ জানান এবং তাদের প্রথম অনুমোদিত ডিপোজিটে রেফারেল বোনাস পান।\n\n"
+            f"👥 <b>মোট আমন্ত্রিত:</b> {refs} জন\n"
+            f"💎 <b>বোনাস রেট:</b> {ref_pct():g}%\n"
+            "🏆 <b>বোনাস কখন পাবেন?</b> বন্ধু প্রথম Deposit Approve হলে\n\n"
+            "🔗 <b>আপনার ব্যক্তিগত Referral Link</b>\n"
             f"<code>{link}</code>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "লিংকটি বন্ধুদের সাথে শেয়ার করুন এবং বোনাস অর্জন করুন!"
+            "📣 লিংকটি বন্ধুদের পাঠান। তারা আপনার লিংক দিয়ে JOIN করলেই রেফারেল হিসেবে গণনা হবে।"
         )
         await q.edit_message_text(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📤 বন্ধুদের সাথে শেয়ার করুন",url=f"https://t.me/share/url?url={link}",style="success")],
-            [InlineKeyboardButton("🔙 Main Menu",callback_data="back",style="primary")]
+            [color_button("📤 বন্ধুদের সাথে শেয়ার করুন",url=f"https://t.me/share/url?url={link}",style="success")],
+            [color_button("🔙 Main Menu",callback_data="back",style="primary")]
         ]))
     elif d=="orders":
         rows=db_all("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",(q.from_user.id,))
@@ -1167,8 +1198,8 @@ async def user_callback(update,context):
             if r["source"] == "api":
                 label += f" · {r['status']}"
             if email: label += f" — {email[:24]}"
-            kb.append([InlineKeyboardButton(label[:60],callback_data=f"order_details_{r['id']}")])
-        kb.append([InlineKeyboardButton("🔙 Back",callback_data="back")])
+            kb.append([color_button(label[:60],callback_data=f"order_details_{r['id']}")])
+        kb.append([color_button("🔙 Back",callback_data="back")])
         await q.edit_message_text("🛍️ MY ORDERS\nনিচের অর্ডার থেকে বিস্তারিত দেখুন:",reply_markup=InlineKeyboardMarkup(kb))
     elif d.startswith("order_email_"):
         oid=int(d.rsplit("_",1)[1])
@@ -1192,8 +1223,8 @@ async def user_callback(update,context):
                  "\n🔐 নিরাপত্তার জন্য Password, Refresh Token বা Mailbox Access Token এখানে দেখানো হয় না।\n" +
                  "নিজের অনুমোদিত অ্যাকাউন্টে সরাসরি সাইন ইন করে প্রয়োজনীয় তথ্য নিজে যাচাই করুন।")
         await q.edit_message_text(details,reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📧 Email Copy / View",callback_data=f"order_email_{oid}")],
-            [InlineKeyboardButton("🔙 My Orders",callback_data="orders")]
+            [color_button("📧 Email Copy / View",callback_data=f"order_email_{oid}")],
+            [color_button("🔙 My Orders",callback_data="orders")]
         ]))
     elif d.startswith("cat_"):
         pid=int(d[4:]); p=db_one("SELECT * FROM products WHERE id=? AND active=1",(pid,))
@@ -1201,7 +1232,7 @@ async def user_callback(update,context):
         children=db_all("SELECT * FROM products WHERE parent=? AND active=1",(pid,))
         api_matches = api_rows_for_category(p["name"])
         if children or api_matches:
-            kb=[[InlineKeyboardButton(f"📦 {s['name']} — ৳{s['price']:.2f}",callback_data=f"cat_{s['id']}")] for s in children]
+            kb=[[color_button(f"📦 {s['name']} — ৳{s['price']:.2f}",callback_data=f"cat_{s['id']}")] for s in children]
             if any(x in (p["name"] or "").lower() for x in ("mail", "gmail", "outlook", "hotmail", "email")):
                 pname = (p["name"] or "").lower()
                 specific_group = None
@@ -1221,7 +1252,7 @@ async def user_callback(update,context):
                             continue
                         price = reseller_price(api_product)
                         stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
-                        kb.append([InlineKeyboardButton(
+                        kb.append([color_button(
                             f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
                             callback_data=f"api_cat_{api_product['product_id']}"
                         )])
@@ -1233,7 +1264,7 @@ async def user_callback(update,context):
                             groups.append(group)
                     for group in groups:
                         group_rows = [r for r in api_matches if api_mail_group(r) == group]
-                        kb.append([InlineKeyboardButton(
+                        kb.append([color_button(
                             f"{API_MAIL_GROUPS[group]} ({len(group_rows)})",
                             callback_data=f"api_group_{group}"
                         )])
@@ -1241,16 +1272,16 @@ async def user_callback(update,context):
                 for api_product in api_matches:
                     price = reseller_price(api_product)
                     stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
-                    kb.append([InlineKeyboardButton(
+                    kb.append([color_button(
                         f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
                         callback_data=f"api_cat_{api_product['product_id']}"
                     )])
-            kb.append([InlineKeyboardButton("🔙 Back",callback_data="buy")])
+            kb.append([color_button("🔙 Back",callback_data="buy")])
             await q.edit_message_text(f"📦 {p['name']}\n\nপ্রোডাক্ট নির্বাচন করুন:",reply_markup=InlineKeyboardMarkup(kb)); return
         stock=db_one("SELECT COUNT(*) c FROM stock WHERE product_id=? AND sold=0",(pid,))["c"]
         await q.edit_message_text(f"{p['description']}\n\nPrice: ৳{p['price']:.2f}\nStock: {stock}",reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"✅ Buy Now — ৳{p['price']:.2f} (Stock:{stock})",callback_data=f"buy_{pid}")],
-            [InlineKeyboardButton("🔙 Back",callback_data="buy")]
+            [color_button(f"✅ Buy Now — ৳{p['price']:.2f} (Stock:{stock})",callback_data=f"buy_{pid}")],
+            [color_button("🔙 Back",callback_data="buy")]
         ]))
     elif d.startswith("buy_"):
         pid=int(d[4:])
@@ -1263,7 +1294,7 @@ async def user_callback(update,context):
             if not p or not u:
                 conn.rollback(); await q.edit_message_text("Product/User not found."); return
             if u["balance"] < p["price"]:
-                conn.rollback(); await q.edit_message_text(f"❌ Balance কম। আপনার: ৳{u['balance']:.2f} | প্রয়োজন: ৳{p['price']:.2f}",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💲 Deposit",callback_data="deposit")]])); return
+                conn.rollback(); await q.edit_message_text(f"❌ Balance কম। আপনার: ৳{u['balance']:.2f} | প্রয়োজন: ৳{p['price']:.2f}",reply_markup=InlineKeyboardMarkup([[color_button("💲 Deposit",callback_data="deposit")]])); return
             if not st:
                 conn.rollback(); await q.edit_message_text("❌ Stock শেষ! Admin-কে জানান।"); return
             conn.execute("UPDATE stock SET sold=1 WHERE id=?",(st["id"],))
@@ -1280,9 +1311,9 @@ async def user_callback(update,context):
         result_text += f"\n💰 Remaining Balance: ৳{u['balance']-p['price']:.2f}\n\n"
         result_text += "🔐 Password/Refresh Token বা Mailbox Access Token বট দেখায় বা সংগ্রহ করে না।"
         await q.edit_message_text(result_text,parse_mode="Markdown",reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📧 Email Copy / View",callback_data=f"order_email_{order_id}")],
-            [InlineKeyboardButton("📋 Product Details",callback_data=f"order_details_{order_id}")],
-            [InlineKeyboardButton("🛍️ My Orders",callback_data="orders")]
+            [color_button("📧 Email Copy / View",callback_data=f"order_email_{order_id}")],
+            [color_button("📋 Product Details",callback_data=f"order_details_{order_id}")],
+            [color_button("🛍️ My Orders",callback_data="orders")]
         ]))
     elif d.startswith("dep_"):
         method=d[4:].upper()
@@ -1299,7 +1330,8 @@ async def user_callback(update,context):
         context.user_data["wait"]="support"
         await q.edit_message_text("আপনার মেসেজ লিখে পাঠান।\n/cancel")
     elif d=="back":
-        await q.edit_message_text("🟣 DIGITAL STORE SHOP\n\nনিচের মেনু থেকে বেছে নিন:")
+        await q.edit_message_text("🟣 DIGITAL STORE SHOP\n\nনিচের মেনু থেকে বেছে নিন:", reply_markup=None)
+        await context.bot.send_message(q.message.chat_id, "🏠 MAIN MENU", reply_markup=main_kb())
 
 async def photo_handler(update,context):
     wait=context.user_data.get("wait")
@@ -1333,15 +1365,13 @@ async def text_handler(update,context):
 
     # Main keyboard actions
     if txt=="🛒 BUY PRODUCTS": await show_buy(update,context,0); return
-    if txt=="📧 ACTIVE GMAIL":
-        r=db_one("SELECT id FROM products WHERE name='Gmail OTP'")
-        await show_buy(update,context,r["id"] if r else 0); return
+    if txt=="👤 PROFILE": await show_profile(update,context); return
     if txt==setting("token_code_label", "🔗 TOKEN CODE"):
         target_url=setting("token_code_url","").strip()
         if target_url.startswith(("https://","http://")):
             await update.message.reply_text(
                 "🔗 Link খুলতে নিচের বাটনে চাপ দিন।",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Link",url=target_url)]])
+                reply_markup=InlineKeyboardMarkup([[color_button("🌐 Open Link",url=target_url)]])
             )
         else:
             await update.message.reply_text("⚠️ এই বাটনের URL এখনো Admin Panel থেকে সেট করা হয়নি।")
@@ -1359,7 +1389,7 @@ async def text_handler(update,context):
             if r["source"] == "api":
                 label += f" · {r['status']}"
             if email: label += f" — {email[:24]}"
-            kb.append([InlineKeyboardButton(label[:60],callback_data=f"order_details_{r['id']}")])
+            kb.append([color_button(label[:60],callback_data=f"order_details_{r['id']}")])
         await update.message.reply_text("🛍️ MY ORDERS\nনিচের অর্ডার থেকে বিস্তারিত দেখুন:",reply_markup=InlineKeyboardMarkup(kb))
         return
     if txt=="🔗 REFERRAL":
@@ -1367,20 +1397,20 @@ async def text_handler(update,context):
         refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(user.id,))["c"]
         link=f"https://t.me/{context.bot.username}?start=ref_{u['id']}"
         text=(
-            "🎁 <b>REFERRAL REWARDS</b>\n"
+            "🎁 <b>INVITE FRIENDS & EARN</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "বন্ধুদের আপনার লিংক দিয়ে বট-এ আমন্ত্রণ জানান।\n\n"
-            f"👥 <b>আপনার রেফারেল:</b> {refs} জন\n"
-            f"💎 <b>রেফারেল বোনাস:</b> {ref_pct()}%\n"
-            "🎉 <b>বোনাস পাবেন:</b> বন্ধু প্রথম Deposit Approve হলে\n\n"
-            "🔗 <b>আপনার ব্যক্তিগত লিংক:</b>\n"
+            "আপনার বন্ধুদের আমন্ত্রণ জানান এবং তাদের প্রথম অনুমোদিত ডিপোজিটে রেফারেল বোনাস পান।\n\n"
+            f"👥 <b>মোট আমন্ত্রিত:</b> {refs} জন\n"
+            f"💎 <b>বোনাস রেট:</b> {ref_pct():g}%\n"
+            "🏆 <b>বোনাস কখন পাবেন?</b> বন্ধু প্রথম Deposit Approve হলে\n\n"
+            "🔗 <b>আপনার ব্যক্তিগত Referral Link</b>\n"
             f"<code>{link}</code>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "লিংকটি বন্ধুদের সাথে শেয়ার করুন এবং বোনাস অর্জন করুন!"
+            "📣 লিংকটি বন্ধুদের পাঠান। তারা আপনার লিংক দিয়ে JOIN করলেই রেফারেল হিসেবে গণনা হবে।"
         )
         await update.message.reply_text(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📤 বন্ধুদের সাথে শেয়ার করুন",url=f"https://t.me/share/url?url={link}",style="success")],
-            [InlineKeyboardButton("🏠 Main Menu",callback_data="back",style="primary")]
+            [color_button("📤 বন্ধুদের সাথে শেয়ার করুন",url=f"https://t.me/share/url?url={link}",style="success")],
+            [color_button("🏠 Main Menu",callback_data="back",style="primary")]
         ]))
         return
     if txt=="✈️ SUPPORT": await show_support(update,context); return
