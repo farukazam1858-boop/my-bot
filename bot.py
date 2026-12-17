@@ -446,15 +446,43 @@ async def show_profile(update, context):
     if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=back_kb())
     else: await update.message.reply_text(text)
 
+def api_product_text(row):
+    return " ".join(str(row[k] or "") for k in ("category", "name", "full_name")).lower()
+
+
+def api_mail_group(row):
+    """Split API mail stock into customer-friendly product families."""
+    hay = api_product_text(row)
+    if "recover" in hay:
+        return "recovery"
+    if "trust" in hay or "trusted" in hay:
+        return "trust"
+    if "gmail" in hay and ("otp" in hay or "code" in hay):
+        return "gmail_otp"
+    if "outlook" in hay or "hotmail" in hay:
+        return "outlook"
+    if "domain" in hay:
+        return "domain_mail"
+    return "other_mail"
+
+
+API_MAIL_GROUPS = {
+    "recovery": "📧 Recovery Mail",
+    "trust": "📧 Trust Mail",
+    "gmail_otp": "📧 Gmail OTP",
+    "outlook": "📧 Outlook / Hotmail",
+    "domain_mail": "📧 Domain Mail",
+    "other_mail": "📧 Other Mail",
+}
+
+
 def api_rows_for_category(category_name):
     """Match supplier products to the existing customer-facing category buttons."""
     name = (category_name or "").lower()
     rows = db_all("SELECT * FROM reseller_products WHERE active=1 AND (stock>0 OR manual=1) ORDER BY full_name")
     matched = []
     for row in rows:
-        hay = " ".join(str(row[k] or "") for k in ("category", "name", "full_name")).lower()
-        # Supplier category is not stored separately in every API version, so use
-        # the product's category/name text to map it to the existing shop category.
+        hay = api_product_text(row)
         if any(x in name for x in ("mail", "gmail", "outlook", "hotmail", "email")):
             ok = any(x in hay for x in ("mail", "gmail", "outlook", "hotmail", "email"))
         elif "vpn" in name:
@@ -466,6 +494,21 @@ def api_rows_for_category(category_name):
         if ok:
             matched.append(row)
     return matched
+
+
+async def show_api_mail_group(q, group):
+    rows = [r for r in api_rows_for_category("MAIL") if api_mail_group(r) == group]
+    if not rows:
+        await q.edit_message_text("এই ধরনের মেইল এখন স্টকে নেই।", reply_markup=back_kb("buy"))
+        return
+    kb = []
+    for r in rows:
+        price = reseller_price(r)
+        stock_text = "Manual" if r["manual"] else str(r["stock"])
+        title = (r["full_name"] or r["name"])[:30]
+        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}")])
+    kb.append([InlineKeyboardButton("🔙 Back to MAIL", callback_data="buy")])
+    await q.edit_message_text(f"{API_MAIL_GROUPS.get(group, '📧 Mail')}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
 async def show_buy(update,context,parent=0):
     uid=update.effective_user.id
@@ -943,6 +986,11 @@ async def user_callback(update,context):
         except Exception as exc:
             log.exception("Could not load reseller products")
             await q.edit_message_text(f"❌ API products load হয়নি: {str(exc)[:180]}", reply_markup=back_kb("buy"))
+    elif d.startswith("api_group_"):
+        group = d[len("api_group_"):]
+        if group not in API_MAIL_GROUPS:
+            await q.edit_message_text("ভুল ক্যাটাগরি।", reply_markup=back_kb("buy")); return
+        await show_api_mail_group(q, group)
     elif d.startswith("api_cat_"):
         pid = d[len("api_cat_"):]
         r = db_one("SELECT * FROM reseller_products WHERE product_id=? AND active=1", (pid,))
@@ -1128,13 +1176,49 @@ async def user_callback(update,context):
         api_matches = api_rows_for_category(p["name"])
         if children or api_matches:
             kb=[[InlineKeyboardButton(f"📦 {s['name']} — ৳{s['price']:.2f}",callback_data=f"cat_{s['id']}")] for s in children]
-            for api_product in api_matches:
-                price = reseller_price(api_product)
-                stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
-                kb.append([InlineKeyboardButton(
-                    f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
-                    callback_data=f"api_cat_{api_product['product_id']}"
-                )])
+            if any(x in (p["name"] or "").lower() for x in ("mail", "gmail", "outlook", "hotmail", "email")):
+                pname = (p["name"] or "").lower()
+                specific_group = None
+                if "recover" in pname:
+                    specific_group = "recovery"
+                elif "trust" in pname:
+                    specific_group = "trust"
+                elif "gmail" in pname:
+                    specific_group = "gmail_otp"
+                elif "outlook" in pname or "hotmail" in pname:
+                    specific_group = "outlook"
+                elif "domain" in pname:
+                    specific_group = "domain_mail"
+                if specific_group:
+                    for api_product in api_matches:
+                        if api_mail_group(api_product) != specific_group:
+                            continue
+                        price = reseller_price(api_product)
+                        stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
+                        kb.append([InlineKeyboardButton(
+                            f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
+                            callback_data=f"api_cat_{api_product['product_id']}"
+                        )])
+                else:
+                    groups = []
+                    for api_product in api_matches:
+                        group = api_mail_group(api_product)
+                        if group not in groups:
+                            groups.append(group)
+                    for group in groups:
+                        group_rows = [r for r in api_matches if api_mail_group(r) == group]
+                        kb.append([InlineKeyboardButton(
+                            f"{API_MAIL_GROUPS[group]} ({len(group_rows)})",
+                            callback_data=f"api_group_{group}"
+                        )])
+            else:
+                for api_product in api_matches:
+                    price = reseller_price(api_product)
+                    stock_text = "Manual" if api_product["manual"] else str(api_product["stock"])
+                    kb.append([InlineKeyboardButton(
+                        f"📦 {((api_product['full_name'] or api_product['name'])[:24])} — ৳{price:.2f} · {stock_text}",
+                        callback_data=f"api_cat_{api_product['product_id']}"
+                    )])
             kb.append([InlineKeyboardButton("🔙 Back",callback_data="buy")])
             await q.edit_message_text(f"📦 {p['name']}\n\nপ্রোডাক্ট নির্বাচন করুন:",reply_markup=InlineKeyboardMarkup(kb)); return
         stock=db_one("SELECT COUNT(*) c FROM stock WHERE product_id=? AND sold=0",(pid,))["c"]
