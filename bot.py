@@ -329,12 +329,13 @@ def safe_email_from_stock(raw):
     return ""
 
 def main_kb():
+    # Restore the previously working Telegram button colors.
     return ReplyKeyboardMarkup([
-        [KeyboardButton("🛒 BUY PRODUCTS")],
-        [KeyboardButton("📧 ACTIVE GMAIL"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"))],
-        [KeyboardButton("💲 DEPOSIT"), KeyboardButton("🌟 BALANCE")],
-        [KeyboardButton("🛍️ ORDERS"), KeyboardButton("🔗 REFERRAL")],
-        [KeyboardButton("✈️ SUPPORT")]
+        [KeyboardButton("🛒 BUY PRODUCTS", style="primary")],
+        [KeyboardButton("📧 ACTIVE GMAIL", style="success"), KeyboardButton(setting("token_code_label", "🔗 TOKEN CODE"), style="primary")],
+        [KeyboardButton("💲 DEPOSIT", style="success"), KeyboardButton("🌟 BALANCE", style="primary")],
+        [KeyboardButton("🛍️ ORDERS", style="primary"), KeyboardButton("🔗 REFERRAL", style="primary")],
+        [KeyboardButton("✈️ SUPPORT", style="primary")]
     ], resize_keyboard=True)
 
 def back_kb(data="back"):
@@ -506,7 +507,7 @@ async def show_api_mail_group(q, group):
         price = reseller_price(r)
         stock_text = "Manual" if r["manual"] else str(r["stock"])
         title = (r["full_name"] or r["name"])[:30]
-        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}")])
+        kb.append([InlineKeyboardButton(f"{title} — ৳{price:.2f} · {stock_text}", callback_data=f"api_cat_{r['product_id']}", style="primary")])
     kb.append([InlineKeyboardButton("🔙 Back to MAIL", callback_data="buy", style="danger")])
     await q.edit_message_text(f"{API_MAIL_GROUPS.get(group, '📧 Mail')}\n\nপ্রোডাক্ট নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -517,9 +518,16 @@ async def show_buy(update,context,parent=0):
     icons={"VPN":"🛡️","Proxy":"🌐","Trusted Mail":"📧","Other Domain Mail":"📧","Recovery Added Mail":"📧","Gmail OTP":"📧","Outlook / Hotmail":"📧","Outlook Domain":"🌐","Facebook ID":"📘","Number":"☎️"}
     kb=[]
     for i in range(0,len(rows),2):
-        kb.append([InlineKeyboardButton(f"{icons.get(r['name'],'📦')} {r['name']}",callback_data=f"cat_{r['id']}") for r in rows[i:i+2]])
+        row_buttons = []
+        for r in rows[i:i+2]:
+            style = "success" if "facebook" in str(r["name"]).lower() else "primary"
+            row_buttons.append(InlineKeyboardButton(
+                f"{icons.get(r['name'],'📦')} {r['name']}",
+                callback_data=f"cat_{r['id']}", style=style
+            ))
+        kb.append(row_buttons)
     # No separate API menu: supplier products are shown inside their matching category.
-    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back")])
+    kb.append([InlineKeyboardButton("❌ Main Menu",callback_data="back", style="danger")])
     title="🛍️ Buy Products" if parent==0 else f"📦 {db_one('SELECT name FROM products WHERE id=?',(parent,))['name']}"
     text=f"{title}\n──────────────────\n🌟 Your balance: ৳{u['balance']:.2f}\n👆 Select a category:"
     if update.callback_query: await update.callback_query.edit_message_text(text,reply_markup=InlineKeyboardMarkup(kb))
@@ -1175,7 +1183,7 @@ async def user_callback(update,context):
         children=db_all("SELECT * FROM products WHERE parent=? AND active=1",(pid,))
         api_matches = api_rows_for_category(p["name"])
         if children or api_matches:
-            kb=[[InlineKeyboardButton(f"📦 {s['name']} — ৳{s['price']:.2f}",callback_data=f"cat_{s['id']}")] for s in children]
+            kb=[[InlineKeyboardButton(f"📦 {s['name']} — ৳{s['price']:.2f}",callback_data=f"cat_{s['id']}", style="primary")] for s in children]
             if any(x in (p["name"] or "").lower() for x in ("mail", "gmail", "outlook", "hotmail", "email")):
                 pname = (p["name"] or "").lower()
                 specific_group = None
