@@ -512,6 +512,122 @@ API_MAIL_GROUPS = {
     "other_mail": "📧 Other Mail",
 }
 
+# Brand names are detected from synced supplier product titles. New brands are
+# discovered automatically from product names during API sync/display.
+VPN_BRANDS = [
+    "Nord VPN", "HMA VPN", "Surfshark VPN", "Turbo VPN", "IPVanish",
+    "Bitdefender VPN", "PIA VPN", "Hotspot Shield", "Express VPN",
+    "Panda VPN", "CyberGhost VPN", "Proton VPN",
+]
+PROXY_BRANDS = [
+    "9 Proxy", "Rapid Proxy", "711 Proxy", "Best Proxy", "Cli Proxy",
+    "Mesh Proxy", "ABC Proxy", "DataImpulse",
+]
+BRAND_ICONS = {
+    "nord vpn":"🔵", "hma vpn":"🟣", "surfshark vpn":"🦈", "turbo vpn":"⚡",
+    "ipvanish":"🟢", "bitdefender vpn":"🛡️", "pia vpn":"🔐",
+    "hotspot shield":"🔥", "express vpn":"🚀", "panda vpn":"🐼",
+    "cyberghost vpn":"👻", "proton vpn":"🟣", "9 proxy":"🔵",
+    "rapid proxy":"🟠", "711 proxy":"🔵", "best proxy":"🅱️",
+    "cli proxy":"🔵", "mesh proxy":"🟢", "abc proxy":"🟣",
+    "dataimpulse":"🟣",
+}
+
+def api_brand_name(row, kind):
+    """Extract a customer-facing VPN/Proxy brand from supplier product text."""
+    import re
+    raw = " ".join(str(row[k] or "") for k in ("full_name", "name", "category")).strip()
+    low = re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+    compact = re.sub(r"[^a-z0-9]+", "", raw.lower())
+    known = VPN_BRANDS if kind == "vpn" else PROXY_BRANDS
+    aliases = {"ipvanish": ("ipvanish", "ip vanish"), "nord vpn": ("nordvpn", "nord vpn"),
+               "surfshark vpn": ("surfshark", "surfshark vpn"), "express vpn": ("expressvpn", "express vpn"),
+               "cyberghost vpn": ("cyberghost", "cyberghost vpn"), "proton vpn": ("protonvpn", "proton vpn"),
+               "bitdefender vpn": ("bitdefender", "bitdefender vpn"), "hotspot shield": ("hotspotshield", "hotspot shield")}
+    for brand in sorted(known, key=len, reverse=True):
+        key = re.sub(r"[^a-z0-9]+", "", brand.lower())
+        alias_keys = [re.sub(r"[^a-z0-9]+", "", x) for x in aliases.get(brand.lower(), (brand,))]
+        if key in compact or any(alias in compact for alias in alias_keys) or re.sub(r"[^a-z0-9]+", " ", brand.lower()).strip() in low:
+            return brand
+    # Fallback for a newly-added brand: take the leading brand words before
+    # package size/duration markers, then append the product family if needed.
+    source = str(row["name"] or row["full_name"] or "").strip()
+    source = re.sub(r"[|,:;()\[\]]", " ", source)
+    stop = re.compile(r"\b(?:\d+\s*(?:gb|mb|tb|days?|day|months?|month|years?|year|hrs?|hours?|weeks?|week|weeks?|devices?|connections?)|\d+\s*[x×])\b", re.I)
+    source = stop.split(source, maxsplit=1)[0].strip(" -_./")
+    words = source.split()
+    if len(words) > 3:
+        words = words[:3]
+    brand = " ".join(words).strip()
+    if not brand:
+        brand = "Other VPN" if kind == "vpn" else "Other Proxy"
+    if kind == "vpn" and "vpn" not in brand.lower():
+        brand += " VPN"
+    if kind == "proxy" and "proxy" not in brand.lower():
+        brand += " Proxy"
+    return brand[:40]
+
+def api_brand_slug(name):
+    import re
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    return slug[:40] or "other"
+
+def api_brand_rows(kind):
+    rows = api_rows_for_category("VPN" if kind == "vpn" else "Proxy")
+    grouped = {}
+    for row in rows:
+        brand = api_brand_name(row, kind)
+        grouped.setdefault(brand, []).append(row)
+    return grouped
+
+async def show_api_brands(q, kind):
+    groups = api_brand_rows(kind)
+    if not groups:
+        await q.edit_message_text(
+            f"এখনো কোনো {('VPN' if kind == 'vpn' else 'Proxy')} API পণ্য পাওয়া যায়নি। Admin Panel থেকে Sync API Products করুন।",
+            reply_markup=back_kb("buy")
+        )
+        return
+    brands = list(groups.items())
+    kb = []
+    for i in range(0, len(brands), 2):
+        row_buttons = []
+        for brand, products in brands[i:i+2]:
+            icon = BRAND_ICONS.get(brand.lower(), "🌐" if kind == "proxy" else "🛡️")
+            row_buttons.append(color_button(
+                f"{icon} {brand} ({len(products)})",
+                callback_data=f"api_brand_{kind}_{api_brand_slug(brand)}",
+                style="primary"
+            ))
+        kb.append(row_buttons)
+    kb.append([color_button("◀️ BACK", callback_data="buy", style="primary"),
+               color_button("🛒 BUY PRODUCTS", callback_data="buy", style="success")])
+    kb.append([color_button("❌ Menu", callback_data="back", style="danger")])
+    title = "🌐 VPN select korun" if kind == "vpn" else "🌐 Select Proxy Brand:"
+    await q.edit_message_text(f"{title}\n\nব্র্যান্ড নির্বাচন করুন:", reply_markup=InlineKeyboardMarkup(kb))
+
+async def show_api_brand_products(q, kind, slug):
+    groups = api_brand_rows(kind)
+    selected = next(((brand, products) for brand, products in groups.items()
+                     if api_brand_slug(brand) == slug), None)
+    if not selected:
+        await q.edit_message_text("এই ব্র্যান্ডের পণ্য এখন পাওয়া যাচ্ছে না।", reply_markup=back_kb("buy"))
+        return
+    brand, products = selected
+    kb = []
+    for product in products:
+        price = reseller_price(product)
+        stock = "Manual" if product["manual"] else str(product["stock"])
+        title = (product["full_name"] or product["name"] or brand)[:42]
+        kb.append([color_button(
+            f"📦 {title} · ৳{price:.2f} · Stock {stock}",
+            callback_data=f"api_cat_{product['product_id']}",
+            style="primary"
+        )])
+    kb.append([color_button("◀️ BACK", callback_data=f"api_kind_{kind}", style="primary"),
+               color_button("🛒 BUY PRODUCTS", callback_data="buy", style="success")])
+    await q.edit_message_text(f"{BRAND_ICONS.get(brand.lower(), '🌐')} <b>{html.escape(brand)}</b>\n\nমেয়াদ / MB অনুযায়ী প্যাকেজ বেছে নিন:", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
 
 def api_rows_for_category(category_name):
     """Match supplier products to the existing customer-facing category buttons."""
@@ -1027,6 +1143,16 @@ async def user_callback(update,context):
         except Exception as exc:
             log.exception("Could not load reseller products")
             await q.edit_message_text(f"❌ API products load হয়নি: {str(exc)[:180]}", reply_markup=back_kb("buy"))
+    elif d.startswith("api_kind_"):
+        kind = d[len("api_kind_"):]
+        if kind not in ("vpn", "proxy"):
+            await q.edit_message_text("ভুল ক্যাটাগরি।", reply_markup=back_kb("buy")); return
+        await show_api_brands(q, kind)
+    elif d.startswith("api_brand_"):
+        parts = d.split("_", 3)
+        if len(parts) != 4 or parts[2] not in ("vpn", "proxy"):
+            await q.edit_message_text("ভুল ব্র্যান্ড।", reply_markup=back_kb("buy")); return
+        await show_api_brand_products(q, parts[2], parts[3])
     elif d.startswith("api_group_"):
         group = d[len("api_group_"):]
         if group not in API_MAIL_GROUPS:
@@ -1172,16 +1298,21 @@ async def user_callback(update,context):
         refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(q.from_user.id,))["c"]
         link=f"https://t.me/{context.bot.username}?start=ref_{u['id']}"
         text=(
-            "🎁 <b>INVITE FRIENDS & EARN</b>\n"
+            "🎁 <b>REFERRAL CLUB</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "আপনার বন্ধুদের আমন্ত্রণ জানান এবং তাদের প্রথম অনুমোদিত ডিপোজিটে রেফারেল বোনাস পান।\n\n"
-            f"👥 <b>মোট আমন্ত্রিত:</b> {refs} জন\n"
-            f"💎 <b>বোনাস রেট:</b> {ref_pct():g}%\n"
-            "🏆 <b>বোনাস কখন পাবেন?</b> বন্ধু প্রথম Deposit Approve হলে\n\n"
-            "🔗 <b>আপনার ব্যক্তিগত Referral Link</b>\n"
+            "বন্ধুদের আমন্ত্রণ জানান, তাদের প্রথম অনুমোদিত ডিপোজিট থেকে বোনাস অর্জন করুন।\n\n"
+            "👥 <b>YOUR INVITES</b>\n"
+            f"<b>{refs}</b> জন বন্ধু আপনার লিংকে যুক্ত হয়েছেন।\n\n"
+            "💎 <b>YOUR REWARD</b>\n"
+            f"প্রথম অনুমোদিত ডিপোজিটের <b>{ref_pct():g}%</b> আপনার ব্যালেন্সে যোগ হবে।\n\n"
+            "🚀 <b>কীভাবে কাজ করে?</b>\n"
+            "১. আপনার লিংক বন্ধুকে শেয়ার করুন।\n"
+            "২. বন্ধু আপনার লিংক দিয়ে বটে JOIN করবে।\n"
+            "৩. তার প্রথম Deposit Admin Approve হলে বোনাস পাবেন।\n\n"
+            "🔗 <b>YOUR PERSONAL LINK</b>\n"
             f"<code>{link}</code>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "📣 লিংকটি বন্ধুদের পাঠান। তারা আপনার লিংক দিয়ে JOIN করলেই রেফারেল হিসেবে গণনা হবে।"
+            "📤 নিচের Share বাটনে চাপ দিয়ে লিংকটি পাঠিয়ে দিন।"
         )
         await q.edit_message_text(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
             [color_button("📤 বন্ধুদের সাথে শেয়ার করুন",url=f"https://t.me/share/url?url={link}",style="success")],
@@ -1268,6 +1399,19 @@ async def user_callback(update,context):
                             f"{API_MAIL_GROUPS[group]} ({len(group_rows)})",
                             callback_data=f"api_group_{group}"
                         )])
+            elif "vpn" in (p["name"] or "").lower() or "proxy" in (p["name"] or "").lower():
+                kind = "vpn" if "vpn" in (p["name"] or "").lower() else "proxy"
+                groups = list(api_brand_rows(kind).items())
+                for i in range(0, len(groups), 2):
+                    brand_row = []
+                    for brand, brand_products in groups[i:i+2]:
+                        icon = BRAND_ICONS.get(brand.lower(), "🌐" if kind == "proxy" else "🛡️")
+                        brand_row.append(color_button(
+                            f"{icon} {brand} ({len(brand_products)})",
+                            callback_data=f"api_brand_{kind}_{api_brand_slug(brand)}",
+                            style="primary"
+                        ))
+                    kb.append(brand_row)
             else:
                 for api_product in api_matches:
                     price = reseller_price(api_product)
@@ -1397,16 +1541,21 @@ async def text_handler(update,context):
         refs=db_one("SELECT COUNT(*) c FROM users WHERE ref_by=?",(user.id,))["c"]
         link=f"https://t.me/{context.bot.username}?start=ref_{u['id']}"
         text=(
-            "🎁 <b>INVITE FRIENDS & EARN</b>\n"
+            "🎁 <b>REFERRAL CLUB</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "আপনার বন্ধুদের আমন্ত্রণ জানান এবং তাদের প্রথম অনুমোদিত ডিপোজিটে রেফারেল বোনাস পান।\n\n"
-            f"👥 <b>মোট আমন্ত্রিত:</b> {refs} জন\n"
-            f"💎 <b>বোনাস রেট:</b> {ref_pct():g}%\n"
-            "🏆 <b>বোনাস কখন পাবেন?</b> বন্ধু প্রথম Deposit Approve হলে\n\n"
-            "🔗 <b>আপনার ব্যক্তিগত Referral Link</b>\n"
+            "বন্ধুদের আমন্ত্রণ জানান, তাদের প্রথম অনুমোদিত ডিপোজিট থেকে বোনাস অর্জন করুন।\n\n"
+            "👥 <b>YOUR INVITES</b>\n"
+            f"<b>{refs}</b> জন বন্ধু আপনার লিংকে যুক্ত হয়েছেন।\n\n"
+            "💎 <b>YOUR REWARD</b>\n"
+            f"প্রথম অনুমোদিত ডিপোজিটের <b>{ref_pct():g}%</b> আপনার ব্যালেন্সে যোগ হবে।\n\n"
+            "🚀 <b>কীভাবে কাজ করে?</b>\n"
+            "১. আপনার লিংক বন্ধুকে শেয়ার করুন।\n"
+            "২. বন্ধু আপনার লিংক দিয়ে বটে JOIN করবে।\n"
+            "৩. তার প্রথম Deposit Admin Approve হলে বোনাস পাবেন।\n\n"
+            "🔗 <b>YOUR PERSONAL LINK</b>\n"
             f"<code>{link}</code>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "📣 লিংকটি বন্ধুদের পাঠান। তারা আপনার লিংক দিয়ে JOIN করলেই রেফারেল হিসেবে গণনা হবে।"
+            "📤 নিচের Share বাটনে চাপ দিয়ে লিংকটি পাঠিয়ে দিন।"
         )
         await update.message.reply_text(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup([
             [color_button("📤 বন্ধুদের সাথে শেয়ার করুন",url=f"https://t.me/share/url?url={link}",style="success")],
